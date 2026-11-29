@@ -1184,3 +1184,212 @@ describe("MqttWire hook errors", () => {
     expect(wire.connectionState).toBe("disconnected")
   })
 })
+
+describe("MqttWire session end", () => {
+  /** A reserved packet type: every version refuses it as malformed. */
+  const MALFORMED = new Uint8Array([0x00, 0x00])
+
+  /** Record sends and the disconnect in one timeline. */
+  function recorded(hooks: Partial<LifecycleHooks> = {}): {
+    wire: MqttWire
+    events: string[]
+    onDisconnect: ReturnType<typeof vi.fn>
+  } {
+    const events: string[] = []
+    const onDisconnect = vi.fn(() => {
+      events.push("onDisconnect")
+    })
+    const wire = new MqttWire({
+      onConnect: () => ({ type: PacketType.CONNACK, sessionPresent: false, reasonCode: 0x00 }),
+      onSend: (data) => {
+        const decoded = decodePacket(data, "5.0")
+        events.push(decoded.ok ? `send:${String(decoded.value.packet.type)}` : "send:?")
+      },
+      onDisconnect,
+      ...hooks
+    })
+    return { wire, events, onDisconnect }
+  }
+
+  it("fires once on a 3.1.1 protocol error after CONNECT", async () => {
+    const { wire, onDisconnect } = recorded()
+    await connectClient(wire, { protocolVersion: "3.1.1" })
+
+    await wire.receive(MALFORMED)
+
+    expect(wire.connectionState).toBe("disconnected")
+    expect(onDisconnect).toHaveBeenCalledTimes(1)
+    expect(onDisconnect.mock.calls[0]?.[1]).toBeInstanceOf(ProtocolError)
+  })
+
+  it("fires once on a 3.1.1 keepalive timeout", async () => {
+    vi.useFakeTimers()
+    try {
+      const { wire, onDisconnect } = recorded()
+      await connectClient(wire, { protocolVersion: "3.1.1", keepAlive: 1 })
+
+      await vi.advanceTimersByTimeAsync(3_000)
+
+      expect(wire.connectionState).toBe("disconnected")
+      expect(onDisconnect).toHaveBeenCalledTimes(1)
+      expect(onDisconnect.mock.calls[0]?.[1]).toEqual(
+        expect.objectContaining({ message: "keepalive timeout" })
+      )
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("fires once on a protocol error before CONNECT", async () => {
+    const { wire, onDisconnect } = recorded()
+
+    await wire.receive(MALFORMED)
+
+    expect(wire.connectionState).toBe("disconnected")
+    expect(onDisconnect).toHaveBeenCalledTimes(1)
+    expect(onDisconnect.mock.calls[0]?.[1]).toBeInstanceOf(ProtocolError)
+  })
+
+  it("on MQTT 5, sends DISCONNECT before the hook, which gets the ProtocolError", async () => {
+    const { wire, events, onDisconnect } = recorded()
+    await connectClient(wire)
+    events.length = 0
+
+    await wire.receive(MALFORMED)
+
+    expect(events).toEqual([`send:${String(PacketType.DISCONNECT)}`, "onDisconnect"])
+    expect(onDisconnect).toHaveBeenCalledTimes(1)
+    expect(onDisconnect.mock.calls[0]?.[1]).toBeInstanceOf(ProtocolError)
+  })
+
+  it("on MQTT 5, a keepalive timeout sends DISCONNECT 0x8D before the hook", async () => {
+    vi.useFakeTimers()
+    try {
+      const { wire, events, onDisconnect } = recorded()
+      await connectClient(wire, { keepAlive: 1 })
+      events.length = 0
+
+      await vi.advanceTimersByTimeAsync(3_000)
+
+      expect(events).toEqual([`send:${String(PacketType.DISCONNECT)}`, "onDisconnect"])
+      expect(onDisconnect).toHaveBeenCalledTimes(1)
+      expect((onDisconnect.mock.calls[0]?.[1] as ProtocolError).reasonCode).toBe(0x8d)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("passes the client's DISCONNECT packet, once", async () => {
+    const { wire, onDisconnect } = recorded()
+    await connectClient(wire)
+
+    await receivePacket(wire, { type: PacketType.DISCONNECT, reasonCode: 0x00 })
+
+    expect(onDisconnect).toHaveBeenCalledTimes(1)
+    expect(onDisconnect.mock.calls[0]?.[0]).toEqual(
+      expect.objectContaining({ type: PacketType.DISCONNECT })
+    )
+  })
+
+  it("passes an Error, once, for a refused CONNECT and for onConnect throwing", async () => {
+    const refused = recorded({
+      onConnect: () => ({ type: PacketType.CONNACK, sessionPresent: false, reasonCode: 0x87 })
+    })
+    await connectClient(refused.wire)
+    expect(refused.onDisconnect).toHaveBeenCalledTimes(1)
+    expect(refused.onDisconnect.mock.calls[0]?.[1]).toBeInstanceOf(ProtocolError)
+
+    const thrown = recorded({
+      onConnect: () => {
+        throw new Error("no")
+      }
+    })
+    await connectClient(thrown.wire)
+    expect(thrown.onDisconnect).toHaveBeenCalledTimes(1)
+    expect(thrown.onDisconnect.mock.calls[0]?.[1]).toEqual(
+      expect.objectContaining({ message: "no" })
+    )
+  })
+
+  it("fires once for a local disconnect() of a connected session", async () => {
+    const { wire, onDisconnect } = recorded()
+    await connectClient(wire)
+
+    await wire.disconnect()
+    await wire.disconnect()
+
+    expect(onDisconnect).toHaveBeenCalledTimes(1)
+  })
+
+  it("fires once for reset() on a live session, and not again for a session that already ended", async () => {
+    const { wire, onDisconnect } = recorded()
+    await connectClient(wire)
+
+    wire.reset()
+    expect(onDisconnect).toHaveBeenCalledTimes(1)
+    expect(wire.connectionState).toBe("awaiting-connect")
+
+    await connectClient(wire)
+    await wire.receive(MALFORMED)
+    expect(onDisconnect).toHaveBeenCalledTimes(2)
+    wire.reset()
+    expect(onDisconnect).toHaveBeenCalledTimes(2)
+  })
+
+  it("ignores bytes that arrive after the session ended, until reset()", async () => {
+    const onConnect = vi.fn(() => ({
+      type: PacketType.CONNACK,
+      sessionPresent: false,
+      reasonCode: 0x00
+    }))
+    const { wire, onDisconnect } = recorded({ onConnect })
+    await wire.receive(MALFORMED)
+
+    await connectClient(wire)
+
+    expect(onConnect).not.toHaveBeenCalled()
+    expect(onDisconnect).toHaveBeenCalledTimes(1)
+  })
+
+  it("reports a throwing onDisconnect through onError on reset()", async () => {
+    const onError = vi.fn()
+    const { wire } = recorded({
+      onError,
+      onDisconnect: async () => Promise.reject(new Error("teardown failed"))
+    })
+    await connectClient(wire)
+
+    wire.reset()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: "teardown failed" }))
+  })
+
+  it("doesn't fire for reset() on a wire that never received anything", () => {
+    const { wire, onDisconnect } = recorded()
+
+    wire.reset()
+
+    expect(onDisconnect).not.toHaveBeenCalled()
+  })
+
+  it("reports a throwing onDisconnect through onError on a keepalive timeout", async () => {
+    vi.useFakeTimers()
+    try {
+      const onError = vi.fn()
+      const { wire } = recorded({
+        onError,
+        onDisconnect: () => {
+          throw new Error("teardown failed")
+        }
+      })
+      await connectClient(wire, { keepAlive: 1 })
+
+      await vi.advanceTimersByTimeAsync(3_000)
+
+      expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: "teardown failed" }))
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
