@@ -124,6 +124,11 @@ on a hook that throws: either one goes to `onError` and ends the session, with D
 5.0 (0x80 for a hook error) and a plain close on 3.1.1, and then `onDisconnect` runs with the error
 as its second argument. Close the transport there.
 
+`onDisconnect` runs exactly once per session, on every version and however the session ends: a
+client DISCONNECT (passed as the first argument), a refused CONNECT, a protocol error or keepalive
+timeout, a hook that threw (the error as the second argument), or your own `disconnect()` or
+`reset()`. It runs after the last bytes the wire sends.
+
 ```ts
 import {
   decodeVariableByteInteger,
