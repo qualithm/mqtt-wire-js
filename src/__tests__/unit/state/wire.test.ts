@@ -264,7 +264,7 @@ describe("MqttWire (Server-Side)", () => {
       expect(sentPackets.length).toBe(initialPackets + 1)
     })
 
-    it("withholds the QoS 1 PUBACK when delivery fails with pubackAfterDelivery", async () => {
+    it("withholds the QoS 1 PUBACK and closes when delivery fails with pubackAfterDelivery", async () => {
       const { wire, sentPackets } = createWire(
         { onPublish: async () => Promise.reject(new Error("forward failed")) },
         { pubackAfterDelivery: true }
@@ -272,18 +272,20 @@ describe("MqttWire (Server-Side)", () => {
       await connectClient(wire)
       const initialPackets = sentPackets.length
 
-      await expect(
-        receivePacket(wire, {
-          type: PacketType.PUBLISH,
-          topic: "test/topic",
-          packetId: 1,
-          qos: 1,
-          retain: false,
-          dup: false,
-          payload: new Uint8Array([1])
-        })
-      ).rejects.toThrow("forward failed")
-      expect(sentPackets.length).toBe(initialPackets)
+      await receivePacket(wire, {
+        type: PacketType.PUBLISH,
+        topic: "test/topic",
+        packetId: 1,
+        qos: 1,
+        retain: false,
+        dup: false,
+        payload: new Uint8Array([1])
+      })
+
+      // Only the DISCONNECT went out: no PUBACK for the failed message.
+      const sent = sentPackets.slice(initialPackets).map(decodeSent)
+      expect(sent.map((p) => p.type)).toEqual([PacketType.DISCONNECT])
+      expect(wire.connectionState).toBe("disconnected")
     })
 
     it("sends the hook's failure reason code and reason string on the QoS 1 PUBACK", async () => {
@@ -1033,5 +1035,152 @@ describe("MqttWire (Server-Side)", () => {
       // Should not disconnect or error
       expect(wire.isConnected).toBe(true)
     })
+  })
+})
+
+/** Decode a packet the wire sent, as 5.0. */
+function decodeSent(data: Uint8Array): { type: number; reasonCode?: number } {
+  const result = decodePacket(data, "5.0")
+  if (!result.ok) {
+    throw new Error("sent an undecodable packet")
+  }
+  return result.value.packet
+}
+
+/** Whether the wire's keepalive timer is still armed. */
+function keepaliveArmed(wire: MqttWire): boolean {
+  return (wire as unknown as { keepAliveTimer: unknown }).keepAliveTimer !== null
+}
+
+const QOS1_PUBLISH: PublishPacket = {
+  type: PacketType.PUBLISH,
+  topic: "test/topic",
+  packetId: 1,
+  qos: 1,
+  retain: false,
+  dup: false,
+  payload: new Uint8Array([1])
+}
+
+describe("MqttWire hook errors", () => {
+  type Case = {
+    name: string
+    hooks: Partial<LifecycleHooks>
+    packet: Parameters<typeof encodePacket>[0]
+  }
+  const boom = (): never => {
+    throw new Error("hook failed")
+  }
+  const cases: Case[] = [
+    { name: "onPublish (default path)", hooks: { onPublish: boom }, packet: QOS1_PUBLISH },
+    {
+      name: "onSubscribe",
+      hooks: { onSubscribe: boom },
+      packet: {
+        type: PacketType.SUBSCRIBE,
+        packetId: 2,
+        subscriptions: [
+          {
+            topicFilter: "a/#",
+            options: { qos: 1, noLocal: false, retainAsPublished: false, retainHandling: 0 }
+          }
+        ]
+      }
+    },
+    {
+      name: "onUnsubscribe",
+      hooks: { onUnsubscribe: boom },
+      packet: { type: PacketType.UNSUBSCRIBE, packetId: 3, topicFilters: ["a/#"] }
+    }
+  ]
+
+  for (const c of cases) {
+    it(`closes the session with DISCONNECT 0x80 when ${c.name} throws`, async () => {
+      const onError = vi.fn()
+      const onDisconnect = vi.fn()
+      const { wire, sentPackets } = createWire({ ...c.hooks, onError, onDisconnect })
+      await connectClient(wire)
+      expect(keepaliveArmed(wire)).toBe(true)
+      const before = sentPackets.length
+
+      await expect(receivePacket(wire, c.packet)).resolves.toBeUndefined()
+
+      expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: "hook failed" }))
+      // On the default path the PUBACK precedes delivery; the session then ends
+      // with one DISCONNECT 0x80.
+      const sent = sentPackets.slice(before).map(decodeSent)
+      expect(sent.filter((p) => p.type === PacketType.DISCONNECT)).toEqual([
+        expect.objectContaining({ reasonCode: 0x80 })
+      ])
+      expect(sent.at(-1)?.type).toBe(PacketType.DISCONNECT)
+      expect(wire.connectionState).toBe("disconnected")
+      expect(keepaliveArmed(wire)).toBe(false)
+      expect(onDisconnect).toHaveBeenCalledTimes(1)
+      expect(onDisconnect.mock.calls[0]?.[1]).toEqual(
+        expect.objectContaining({ message: "hook failed" })
+      )
+    })
+  }
+
+  it("closes without sending when onSend throws", async () => {
+    const onError = vi.fn()
+    const onDisconnect = vi.fn()
+    let failSend = false
+    const sent: Uint8Array[] = []
+    const wire = new MqttWire({
+      onConnect: () => ({ type: PacketType.CONNACK, sessionPresent: false, reasonCode: 0x00 }),
+      onSend: (data) => {
+        if (failSend) {
+          throw new Error("socket closed")
+        }
+        sent.push(data)
+      },
+      onError,
+      onDisconnect
+    })
+    await connectClient(wire)
+    failSend = true
+    const before = sent.length
+
+    await expect(receivePacket(wire, QOS1_PUBLISH)).resolves.toBeUndefined()
+
+    expect(sent.length).toBe(before)
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: "socket closed" }))
+    expect(wire.connectionState).toBe("disconnected")
+    expect(keepaliveArmed(wire)).toBe(false)
+    expect(onDisconnect).toHaveBeenCalledTimes(1)
+  })
+
+  it("closes a 3.1.1 session without a DISCONNECT", async () => {
+    const onDisconnect = vi.fn()
+    // pubackAfterDelivery, so the failed message sends nothing either.
+    const { wire, sentPackets } = createWire(
+      { onPublish: boom, onDisconnect },
+      { pubackAfterDelivery: true }
+    )
+    await connectClient(wire, { protocolVersion: "3.1.1" })
+    const before = sentPackets.length
+
+    await expect(receivePacket(wire, QOS1_PUBLISH, "3.1.1")).resolves.toBeUndefined()
+
+    expect(sentPackets.length).toBe(before)
+    expect(wire.connectionState).toBe("disconnected")
+    expect(onDisconnect).toHaveBeenCalledTimes(1)
+  })
+
+  it("handles no frame after the failing one in the same chunk", async () => {
+    const onPublish = vi.fn(boom)
+    const onSubscribe = vi.fn()
+    const { wire } = createWire({ onPublish, onSubscribe })
+    await connectClient(wire)
+    const chunk = new Uint8Array([
+      ...encodePacket(QOS1_PUBLISH, "5.0"),
+      ...encodePacket({ ...QOS1_PUBLISH, packetId: 2 }, "5.0")
+    ])
+
+    await wire.receive(chunk)
+
+    expect(onPublish).toHaveBeenCalledTimes(1)
+    expect(wire.connectionState).toBe("disconnected")
   })
 })

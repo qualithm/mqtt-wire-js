@@ -108,8 +108,11 @@ function main(): void {
     console.log("Client connected")
 
     socket.on("data", (data: Buffer) => {
-      // MqttWire handles all protocol processing
-      void wire.receive(data)
+      // MqttWire handles all protocol processing. A hook error ends the session
+      // through onDisconnect; a rejection here is a bug in the wire, so close.
+      wire.receive(data).catch(() => {
+        socket.destroy()
+      })
     })
 
     socket.on("close", () => {
