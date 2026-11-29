@@ -110,12 +110,15 @@ export class StateError extends Error {
  *     packetId: packet.packetId,
  *     reasonCodes: packet.subscriptions.map(s => s.options.qos)
  *   }),
- *   onDisconnect: () => console.log('client disconnected'),
+ *   onDisconnect: () => socket.end(),
  *   onError: (err) => console.error(err)
  * })
  *
- * // Receive data from transport
- * socket.on('data', (chunk) => wire.receive(chunk))
+ * // Receive data from transport. A hook error ends the session through
+ * // onDisconnect; a rejection here is a bug in the wire.
+ * socket.on('data', (chunk) => {
+ *   wire.receive(chunk).catch(() => socket.destroy())
+ * })
  *
  * // Publish to client
  * await wire.publish('topic', payload, { qos: 1 })
@@ -150,6 +153,8 @@ export class MqttWire {
   // Keepalive timer
   private keepAliveTimer: ReturnType<typeof setTimeout> | null = null
   private lastActivity = 0
+  /** The last error `onSend` threw, so a hook-error close skips sending. */
+  private lastSendError: unknown = undefined
   private clientKeepAlive = 0
 
   // Client info from CONNECT
@@ -233,6 +238,10 @@ export class MqttWire {
    * (TCP socket, WebSocket, etc.). Complete packets will be parsed
    * and appropriate hooks called.
    *
+   * Resolves even when a hook throws: the error goes to `onError`, the
+   * session ends (DISCONNECT 0x80 on 5.0) and `onDisconnect` runs with it.
+   * Frames after the failing one in the same chunk are dropped.
+   *
    * @param data - Incoming data chunk
    */
   async receive(data: Uint8Array): Promise<void> {
@@ -256,7 +265,14 @@ export class MqttWire {
         continue
       }
 
-      await this.handlePacket(decodeResult.value.packet)
+      try {
+        await this.handlePacket(decodeResult.value.packet)
+      } catch (error) {
+        // A hook threw. End the session rather than reject: the rest of this
+        // chunk belongs to a connection the consumer can no longer trust.
+        await this.closeOnHookError(error)
+        break
+      }
     }
   }
 
@@ -742,6 +758,43 @@ export class MqttWire {
   // Error Handling
   // ---------------------------------------------------------------------------
 
+  /**
+   * End the session after a hook threw: report the error, send DISCONNECT
+   * 0x80 on 5.0 unless sending is what failed, clear state, and tell the
+   * consumer the connection is closed. The client resends unacknowledged QoS
+   * messages when it reconnects.
+   */
+  private async closeOnHookError(thrown: unknown): Promise<void> {
+    const error = thrown instanceof Error ? thrown : new Error(String(thrown))
+    const sendFailed = thrown === this.lastSendError
+    this.lastSendError = undefined
+    const wasOpen = this.state !== "disconnected"
+
+    try {
+      this.hooks.onError?.(error)
+    } catch {
+      // The session is closing either way.
+    }
+
+    if (this.state === "connected" && this.protocolVersion === "5.0" && !sendFailed) {
+      try {
+        await this.sendPacket({ type: PacketType.DISCONNECT, reasonCode: 0x80 })
+      } catch {
+        // The transport is going away; the close below still happens.
+      }
+    }
+
+    this.cleanup()
+
+    if (wasOpen && this.hooks.onDisconnect) {
+      try {
+        await this.hooks.onDisconnect(undefined, error)
+      } catch {
+        // Already closed; nothing further to undo.
+      }
+    }
+  }
+
   private async handleProtocolError(error: ProtocolError): Promise<void> {
     if (this.hooks.onError) {
       this.hooks.onError(error)
@@ -804,7 +857,13 @@ export class MqttWire {
   private async sendPacket(packet: MqttPacket): Promise<void> {
     const data = encodePacket(packet, this.protocolVersion)
     this.lastActivity = Date.now()
-    await this.hooks.onSend(data)
+    try {
+      await this.hooks.onSend(data)
+    } catch (error) {
+      // Remembered so a hook-error close doesn't send through a failed transport.
+      this.lastSendError = error
+      throw error
+    }
   }
 
   // ---------------------------------------------------------------------------

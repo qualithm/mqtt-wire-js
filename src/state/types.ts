@@ -178,7 +178,8 @@ export type PublishOutcome = {
  *
  * QoS acknowledgements (PUBACK, PUBREC) are handled automatically. With
  * `pubackAfterDelivery`, a QoS 1 PUBACK waits for this hook: a hook that
- * throws withholds it, and a returned `PublishOutcome` sets its reason code.
+ * throws withholds it and ends the session, and a returned `PublishOutcome`
+ * sets its reason code.
  * MQTT 3.1.1 has no PUBACK reason code, so there a failure outcome withholds
  * the PUBACK like a throw. Outside `pubackAfterDelivery`, and for QoS 0 and 2,
  * a returned outcome is ignored.
@@ -260,10 +261,12 @@ export type MqttWireOptions = {
   /** Maximum retry count before giving up */
   readonly maxRetries?: number
   /**
-   * Send a QoS 1 PUBACK only after `onPublish` resolves. A hook that throws
-   * then leaves the message unacknowledged, so the client keeps it and resends
-   * it, instead of the server acknowledging data it failed to handle. Off by
-   * default: the PUBACK goes out before delivery.
+   * Send a QoS 1 PUBACK only after `onPublish` resolves, instead of the server
+   * acknowledging data it failed to handle. A hook that throws ends the
+   * session with no PUBACK for that message, so the client resends it when it
+   * reconnects; return a `PublishOutcome` with a failure reason code to refuse
+   * it and keep the session. Off by default: the PUBACK goes out before
+   * delivery.
    */
   readonly pubackAfterDelivery?: boolean
 }
