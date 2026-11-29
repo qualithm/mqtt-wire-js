@@ -57,10 +57,16 @@ const server = net.createServer((socket) => {
       reasonCodes: packet.subscriptions.map((s) => s.options.qos)
     }),
 
-    onDisconnect: () => console.log("Client disconnected")
+    // The wire has ended the session (a client DISCONNECT, a protocol error or a
+    // hook that threw): close the socket too.
+    onDisconnect: () => socket.end()
   })
 
-  socket.on("data", (chunk: Buffer) => void wire.receive(chunk))
+  // receive() resolves even when a hook throws; a rejection is a bug in the wire,
+  // so close the socket rather than let it go unhandled.
+  socket.on("data", (chunk: Buffer) => {
+    wire.receive(chunk).catch(() => socket.destroy())
+  })
   socket.on("close", () => wire.reset())
 })
 
@@ -103,8 +109,9 @@ const packet = writer.toUint8Array()
 ### Acknowledge after delivery
 
 By default a QoS 1 PUBACK is sent before `onPublish` runs. Set `pubackAfterDelivery` to acknowledge
-only once the hook resolves: a hook that throws leaves the message unacknowledged, so the client
-keeps it and resends it.
+only once the hook resolves. A hook that throws ends the session with no PUBACK for that message, so
+the client resends it when it reconnects. To refuse one message and keep the session, return a
+`PublishOutcome` with a `reasonCode` of 0x80 or above instead of throwing.
 
 ```ts
 const wire = new MqttWire(hooks, { pubackAfterDelivery: true })
@@ -112,7 +119,10 @@ const wire = new MqttWire(hooks, { pubackAfterDelivery: true })
 
 ### Error Handling
 
-MqttWire uses lifecycle hooks for error reporting — `receive()` does not throw protocol errors.
+MqttWire uses lifecycle hooks for error reporting. `receive()` does not reject on protocol errors or
+on a hook that throws: either one goes to `onError` and ends the session, with DISCONNECT on MQTT
+5.0 (0x80 for a hook error) and a plain close on 3.1.1, and then `onDisconnect` runs with the error
+as its second argument. Close the transport there.
 
 ```ts
 import {
@@ -147,7 +157,7 @@ const wire = new MqttWire({
   }
 })
 
-// receive() handles protocol errors internally; guard against unexpected failures
+// receive() handles protocol and hook errors itself; a rejection is a bug in the wire
 socket.on("data", (chunk: Buffer) => {
   wire.receive(chunk).catch((err) => {
     console.error("unexpected receive error", err)
