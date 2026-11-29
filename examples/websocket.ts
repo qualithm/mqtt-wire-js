@@ -139,8 +139,11 @@ function main(): void {
           data = new TextEncoder().encode(message)
         }
 
-        // MqttWire handles all protocol processing
-        void wire.receive(data)
+        // MqttWire handles all protocol processing. A hook error ends the session
+        // through onDisconnect; a rejection here is a bug in the wire, so close.
+        wire.receive(data).catch(() => {
+          ws.close()
+        })
       },
 
       close(ws) {
