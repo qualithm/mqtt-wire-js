@@ -1337,11 +1337,9 @@ describe("MqttWire session end", () => {
   })
 
   it("ignores bytes that arrive after the session ended, until reset()", async () => {
-    const onConnect = vi.fn(() => ({
-      type: PacketType.CONNACK,
-      sessionPresent: false,
-      reasonCode: 0x00
-    }))
+    const onConnect = vi.fn(
+      (): ConnackPacket => ({ type: PacketType.CONNACK, sessionPresent: false, reasonCode: 0x00 })
+    )
     const { wire, onDisconnect } = recorded({ onConnect })
     await wire.receive(MALFORMED)
 
