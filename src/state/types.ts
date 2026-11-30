@@ -28,6 +28,7 @@ import type { ReasonCode } from "../types.js"
 export type ConnectionState =
   | "awaiting-connect" // Waiting for client CONNECT
   | "connected" // CONNACK sent, session active
+  | "disconnecting" // Ending: only the server's DISCONNECT may still go out
   | "disconnected" // Connection closed
 
 /**
