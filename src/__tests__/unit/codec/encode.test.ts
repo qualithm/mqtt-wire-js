@@ -168,8 +168,8 @@ describe("encodePacket", () => {
         [0x8a, 0x05],
         [0x8c, 0x05],
         [0x80, 0x03],
-        [0x97, 0x03],
-        [0x04, 0x04]
+        [0x88, 0x03],
+        [0x97, 0x03]
       ]
       for (const [reasonCode, returnCode] of cases) {
         const bytes = encodePacket(
@@ -178,6 +178,16 @@ describe("encodePacket", () => {
         )
         expect(bytes[1]).toBe(2)
         expect(bytes[3]).toBe(returnCode)
+      }
+    })
+
+    it("never passes a 3.1.1 return code through, so a non-zero code still refuses", () => {
+      for (const code of [0x01, 0x02, 0x03, 0x04, 0x05]) {
+        const bytes = encodePacket(
+          { type: PacketType.CONNACK, sessionPresent: false, reasonCode: code as ReasonCode },
+          "3.1.1"
+        )
+        expect(bytes[3]).toBe(0x03)
       }
     })
   })

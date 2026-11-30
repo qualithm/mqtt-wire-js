@@ -559,8 +559,8 @@ export class MqttWire {
       return
     }
 
-    // Check if connection was accepted
-    if (connack.reasonCode >= 0x80) {
+    // Only 0x00 accepts; any other code refuses and closes the connection [MQTT-3.2.2-5]
+    if (connack.reasonCode !== 0x00) {
       await this.endSession(
         undefined,
         new ProtocolError(

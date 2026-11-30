@@ -191,7 +191,10 @@ export type ConnackPacket = {
   readonly type: typeof PacketType.CONNACK
   /** Session present flag */
   readonly sessionPresent: boolean
-  /** Reason code (5.0) or return code (3.1.1) */
+  /**
+   * MQTT 5.0 reason code; 0x00 accepts and any other code refuses. Under 3.1.1 it is mapped
+   * to and from the return code on the wire, never written as one.
+   */
   readonly reasonCode: ReasonCode
   /** CONNACK properties (5.0) */
   readonly properties?: ConnackProperties
