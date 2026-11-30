@@ -1574,7 +1574,7 @@ describe("MqttWire error close", () => {
       await connectClient(wire, { keepAlive: 1 })
 
       await vi.advanceTimersByTimeAsync(1_600)
-      expect(wire.connectionState).toBe("disconnected")
+      expect(wire.connectionState).toBe("disconnecting")
       expect(sends).toBe(2)
       expect(onDisconnect).not.toHaveBeenCalled()
 
@@ -1585,6 +1585,7 @@ describe("MqttWire error close", () => {
       expect(sends).toBe(2)
       expect(onError).toHaveBeenCalledTimes(1)
       expect(onDisconnect).toHaveBeenCalledTimes(1)
+      expect(wire.connectionState).toBe("disconnected")
       expect(vi.getTimerCount()).toBe(0)
     } finally {
       vi.useRealTimers()
@@ -1792,5 +1793,265 @@ describe("MqttWire close races", () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+describe("MqttWire disconnecting", () => {
+  /** A wire that records each sent packet's type (and DISCONNECT reason), with a slow onSend. */
+  function slowWire(
+    hooks: Partial<LifecycleHooks> = {},
+    options: MqttWireOptions = {},
+    delayMs = 20
+  ): { wire: MqttWire; sent: string[]; onDisconnect: ReturnType<typeof vi.fn> } {
+    const sent: string[] = []
+    const onDisconnect = vi.fn()
+    const wire = new MqttWire(
+      {
+        onConnect: () => ({ type: PacketType.CONNACK, sessionPresent: false, reasonCode: 0x00 }),
+        onSend: async (data) => {
+          const decoded = decodePacket(data, "5.0")
+          if (decoded.ok) {
+            const { packet } = decoded.value
+            sent.push(
+              packet.type === PacketType.DISCONNECT
+                ? `DISCONNECT:0x${(packet.reasonCode ?? 0).toString(16)}`
+                : String(packet.type)
+            )
+          }
+          if (delayMs > 0 && decoded.ok && decoded.value.packet.type !== PacketType.CONNACK) {
+            await new Promise((resolve) => setTimeout(resolve, delayMs))
+          }
+        },
+        onDisconnect,
+        ...hooks
+      },
+      options
+    )
+    return { wire, sent, onDisconnect }
+  }
+
+  /** The packets sent after the first DISCONNECT. */
+  function afterDisconnect(sent: string[]): string[] {
+    const at = sent.findIndex((s) => s.startsWith("DISCONNECT"))
+    return at === -1 ? [] : sent.slice(at + 1)
+  }
+
+  it("(A) sends no PUBACK for a publish whose hook disconnected the session", async () => {
+    const ref: { wire?: MqttWire } = {}
+    const made = slowWire(
+      {
+        onPublish: async () => {
+          await ref.wire?.disconnect(0x95)
+        }
+      },
+      { pubackAfterDelivery: true },
+      0
+    )
+    ref.wire = made.wire
+    await connectClient(made.wire)
+
+    await receivePacket(made.wire, {
+      type: PacketType.PUBLISH,
+      topic: "t",
+      packetId: 7,
+      payload: new Uint8Array([1]),
+      qos: 1,
+      retain: false,
+      dup: false
+    })
+
+    expect(made.sent).toEqual([String(PacketType.CONNACK), "DISCONNECT:0x95"])
+    expect(made.onDisconnect).toHaveBeenCalledTimes(1)
+  })
+
+  it("(B) sends one DISCONNECT and rejects publish() while disconnecting", async () => {
+    vi.useFakeTimers()
+    try {
+      const { wire, sent, onDisconnect } = slowWire()
+      await connectClient(wire)
+
+      const first = wire.disconnect(0x00)
+      expect(wire.connectionState).toBe("disconnecting")
+      const second = wire.disconnect(0x98)
+      const publishing = wire.publish("t", new Uint8Array([1]), { qos: 1 })
+      await expect(publishing).rejects.toBeInstanceOf(StateError)
+      await vi.advanceTimersByTimeAsync(100)
+      await Promise.all([first, second])
+
+      expect(sent).toEqual([String(PacketType.CONNACK), "DISCONNECT:0x0"])
+      expect(onDisconnect).toHaveBeenCalledTimes(1)
+      expect(wire.connectionState).toBe("disconnected")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("(D) fires onDisconnect once when the client's DISCONNECT arrives during disconnect()", async () => {
+    vi.useFakeTimers()
+    try {
+      const { wire, sent, onDisconnect } = slowWire()
+      await connectClient(wire)
+
+      const closing = wire.disconnect()
+      await receivePacket(wire, { type: PacketType.DISCONNECT, reasonCode: 0x00 })
+      await vi.advanceTimersByTimeAsync(100)
+      await closing
+
+      expect(afterDisconnect(sent)).toEqual([])
+      expect(onDisconnect).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("(I) sends one DISCONNECT when a keepalive timeout races disconnect()", async () => {
+    vi.useFakeTimers()
+    try {
+      const { wire, sent, onDisconnect } = slowWire({}, {}, 5_000)
+      await connectClient(wire, { keepAlive: 1 })
+
+      // The timeout fires first; its DISCONNECT is still going out when
+      // disconnect() is called.
+      await vi.advanceTimersByTimeAsync(1_600)
+      expect(wire.connectionState).toBe("disconnecting")
+      const closing = wire.disconnect()
+      await vi.advanceTimersByTimeAsync(10_000)
+      await closing
+
+      expect(sent.filter((s) => s.startsWith("DISCONNECT"))).toEqual(["DISCONNECT:0x8d"])
+      expect(onDisconnect).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("sends no SUBACK or UNSUBACK once the hook ended the session", async () => {
+    const ref: { wire?: MqttWire } = {}
+    const made = slowWire(
+      {
+        onSubscribe: async (packet: SubscribePacket): Promise<SubackPacket> => {
+          await ref.wire?.disconnect()
+          return { type: PacketType.SUBACK, packetId: packet.packetId, reasonCodes: [0x00] }
+        }
+      },
+      {},
+      0
+    )
+    ref.wire = made.wire
+    await connectClient(made.wire)
+
+    await receivePacket(made.wire, {
+      type: PacketType.SUBSCRIBE,
+      packetId: 1,
+      subscriptions: [
+        {
+          topicFilter: "t",
+          options: { qos: 0, noLocal: false, retainAsPublished: false, retainHandling: 0 }
+        }
+      ]
+    })
+
+    expect(afterDisconnect(made.sent)).toEqual([])
+    expect(made.sent).not.toContain(String(PacketType.SUBACK))
+
+    const unsub = slowWire(
+      {
+        onUnsubscribe: async (packet: UnsubscribePacket): Promise<UnsubackPacket> => {
+          await unsubWire?.disconnect()
+          return { type: PacketType.UNSUBACK, packetId: packet.packetId, reasonCodes: [0x00] }
+        }
+      },
+      {},
+      0
+    )
+    const unsubWire: MqttWire | undefined = unsub.wire
+    await connectClient(unsub.wire)
+    await receivePacket(unsub.wire, {
+      type: PacketType.UNSUBSCRIBE,
+      packetId: 2,
+      topicFilters: ["t"]
+    })
+    expect(unsub.sent).not.toContain(String(PacketType.UNSUBACK))
+  })
+
+  it("doesn't mark a session connected that disconnect() ended while the CONNACK was sent", async () => {
+    let release: () => void = () => undefined
+    const onDisconnect = vi.fn()
+    const wire = new MqttWire({
+      onConnect: () => ({ type: PacketType.CONNACK, sessionPresent: false, reasonCode: 0x00 }),
+      onSend: async () =>
+        new Promise<void>((resolve) => {
+          release = resolve
+        }),
+      onDisconnect
+    })
+
+    const connecting = connectClient(wire, { keepAlive: 1 })
+    await Promise.resolve()
+    await wire.disconnect()
+    release()
+    await connecting
+
+    expect(wire.connectionState).toBe("disconnected")
+    expect(onDisconnect).toHaveBeenCalledTimes(1)
+  })
+
+  it("ends a disconnect() whose DISCONNECT never sends after closeTimeoutMs", async () => {
+    vi.useFakeTimers()
+    try {
+      let sends = 0
+      const onDisconnect = vi.fn()
+      const wire = new MqttWire(
+        {
+          onConnect: () => ({ type: PacketType.CONNACK, sessionPresent: false, reasonCode: 0x00 }),
+          onSend: (): void | Promise<void> => {
+            sends += 1
+            return sends === 1 ? undefined : new Promise<void>(() => undefined)
+          },
+          onDisconnect
+        },
+        { closeTimeoutMs: 1_000 }
+      )
+      await connectClient(wire)
+
+      const closing = wire.disconnect()
+      await vi.advanceTimersByTimeAsync(1_000)
+      await closing
+
+      expect(wire.connectionState).toBe("disconnected")
+      expect(onDisconnect).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("sends no refusal CONNACK for an onConnect that reset() overtook", async () => {
+    let fail: (error: Error) => void = () => undefined
+    const sent: Uint8Array[] = []
+    const wire = new MqttWire({
+      onConnect: async (): Promise<ConnackPacket> =>
+        new Promise<ConnackPacket>((_resolve, reject) => {
+          fail = reject
+        }),
+      onSend: (data) => {
+        sent.push(data)
+      }
+    })
+
+    const connecting = connectClient(wire)
+    await Promise.resolve()
+    wire.reset()
+    fail(new Error("lookup failed"))
+    await connecting
+
+    expect(sent).toEqual([])
+    expect(wire.connectionState).toBe("awaiting-connect")
+  })
+
+  it("ignores a PUBREL or PUBREC before CONNECT", async () => {
+    const { wire, sent } = slowWire({}, {}, 0)
+    await receivePacket(wire, { type: PacketType.PUBREL, packetId: 1, reasonCode: 0x00 })
+    await receivePacket(wire, { type: PacketType.PUBREC, packetId: 1, reasonCode: 0x00 })
+    expect(sent).toEqual([])
   })
 })
