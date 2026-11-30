@@ -155,18 +155,18 @@ function encodeConnect(packet: ConnectPacket, version: ProtocolVersion): Uint8Ar
 // -----------------------------------------------------------------------------
 
 /**
- * The MQTT 3.1.1 CONNACK return code for a reason code (§3.2.2.3), which allows only 0–5.
- * A code already in that range passes through; any failure without a 3.1.1 equivalent is
- * "server unavailable".
+ * The MQTT 3.1.1 CONNACK return code for an MQTT 5.0 CONNACK reason code (§3.2.2.3).
+ * Only 0x00 maps to 0x00 (accepted). The input is always read as a 5.0 code, never as a
+ * 3.1.1 return code, so every other code refuses: a 5.0 code with a 3.1.1 equivalent maps to
+ * it, and any other code is "server unavailable".
  *
- * @param reasonCode - an MQTT 5.0 reason code, or a 3.1.1 return code
+ * @param reasonCode - an MQTT 5.0 reason code
  * @returns the 3.1.1 return code
  */
 function connackReturnCode311(reasonCode: number): number {
-  if (reasonCode <= 0x05) {
-    return reasonCode
-  }
   switch (reasonCode) {
+    case 0x00: // Success
+      return 0x00
     case 0x84: // Unsupported protocol version
       return 0x01
     case 0x85: // Client identifier not valid
