@@ -914,6 +914,36 @@ describe("decodePacket", () => {
       expect(packet.sessionPresent).toBe(false)
     })
 
+    it("decodes a 3.1.1 CONNACK return code as its 5.0 reason code", () => {
+      const cases: [number, number][] = [
+        [0x00, 0x00],
+        [0x01, 0x84],
+        [0x02, 0x85],
+        [0x03, 0x88],
+        [0x04, 0x86],
+        [0x05, 0x87]
+      ]
+      for (const [returnCode, reasonCode] of cases) {
+        const result = decodePacket(new Uint8Array([0x20, 0x02, 0x00, returnCode]), "3.1.1")
+
+        expect(result.ok).toBe(true)
+        if (!result.ok) {
+          return
+        }
+        expect((result.value.packet as ConnackPacket).reasonCode).toBe(reasonCode)
+      }
+    })
+
+    it("rejects a reserved 3.1.1 CONNACK return code", () => {
+      const result = decodePacket(new Uint8Array([0x20, 0x02, 0x00, 0x06]), "3.1.1")
+
+      expect(result.ok).toBe(false)
+      if (result.ok) {
+        return
+      }
+      expect(result.error.code).toBe("MALFORMED_PACKET")
+    })
+
     it("decodes PUBLISH for 3.1.1", () => {
       const original: PublishPacket = {
         type: PacketType.PUBLISH,

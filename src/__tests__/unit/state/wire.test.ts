@@ -15,6 +15,7 @@ import type {
   UnsubscribePacket
 } from "../../../packets/types.js"
 import type { LifecycleHooks, MqttWireOptions } from "../../../state/types.js"
+import type { ReasonCode } from "../../../types.js"
 import { MqttWire, ProtocolError, StateError } from "../../../wire.js"
 
 /**
@@ -188,6 +189,112 @@ describe("MqttWire (Server-Side)", () => {
       expect(wire.connectionState).toBe("disconnected")
       expect(onDisconnect).toHaveBeenCalled()
     })
+
+    describe.each(["3.1.1", "5.0"] as const)(
+      "refusal below 0x80 (%s) [MQTT-3.2.2-5]",
+      (version) => {
+        const qos0Publish: PublishPacket = {
+          type: PacketType.PUBLISH,
+          topic: "after/refusal",
+          qos: 0,
+          retain: false,
+          dup: false,
+          payload: new Uint8Array([1])
+        }
+
+        /** A wire whose onConnect hook answers with `code`, observed by mocks. */
+        function refusing(code: number): {
+          wire: MqttWire
+          onDisconnect: ReturnType<typeof vi.fn>
+          onPublish: ReturnType<typeof vi.fn>
+          sentPackets: Uint8Array[]
+        } {
+          const onDisconnect = vi.fn()
+          const onPublish = vi.fn()
+          const onConnect = vi.fn(
+            (): ConnackPacket => ({
+              type: PacketType.CONNACK,
+              sessionPresent: false,
+              reasonCode: code as ReasonCode
+            })
+          )
+          const { wire, sentPackets } = createWire({ onConnect, onDisconnect, onPublish })
+          return { wire, onDisconnect, onPublish, sentPackets }
+        }
+
+        it.each([0x01, 0x02, 0x03, 0x04, 0x05])(
+          "closes the connection after a CONNACK of 0x%s",
+          async (code) => {
+            vi.useFakeTimers()
+            try {
+              const { wire, onDisconnect, sentPackets } = refusing(code)
+
+              await connectClient(wire, { protocolVersion: version, keepAlive: 1 })
+
+              expect(sentPackets).toHaveLength(1) // the refusing CONNACK
+              expect(wire.connectionState).toBe("disconnected")
+              expect(wire.isConnected).toBe(false)
+              expect(vi.getTimerCount()).toBe(0) // keepalive never started
+              expect(onDisconnect).toHaveBeenCalledTimes(1)
+              const error = onDisconnect.mock.calls[0]?.[1] as unknown
+              expect(error).toBeInstanceOf(ProtocolError)
+              expect((error as ProtocolError).reasonCode).toBe(code)
+            } finally {
+              vi.useRealTimers()
+            }
+          }
+        )
+
+        it.each([0x01, 0x02, 0x03, 0x04, 0x05])(
+          "never delivers a PUBLISH sent after a CONNACK of 0x%s",
+          async (code) => {
+            const { wire, onPublish } = refusing(code)
+
+            await connectClient(wire, { protocolVersion: version })
+            await receivePacket(wire, qos0Publish, version)
+
+            expect(onPublish).not.toHaveBeenCalled()
+          }
+        )
+
+        it.each([0x01, 0x02, 0x03, 0x04, 0x05])(
+          "never delivers a PUBLISH pipelined behind a CONNECT refused with 0x%s",
+          async (code) => {
+            const { wire, onPublish } = refusing(code)
+            const connect = encodePacket(
+              {
+                type: PacketType.CONNECT,
+                protocolVersion: version,
+                clientId: "test-client",
+                cleanStart: true,
+                keepAlive: 60
+              },
+              version
+            )
+            const publish = encodePacket(qos0Publish, version)
+            const chunk = new Uint8Array(connect.length + publish.length)
+            chunk.set(connect)
+            chunk.set(publish, connect.length)
+
+            await wire.receive(chunk)
+
+            expect(wire.connectionState).toBe("disconnected")
+            expect(onPublish).not.toHaveBeenCalled()
+          }
+        )
+
+        it("still connects on a CONNACK of 0x00, and delivers PUBLISH", async () => {
+          const { wire, onDisconnect, onPublish } = refusing(0x00)
+
+          await connectClient(wire, { protocolVersion: version })
+          await receivePacket(wire, qos0Publish, version)
+
+          expect(wire.connectionState).toBe("connected")
+          expect(onDisconnect).not.toHaveBeenCalled()
+          expect(onPublish).toHaveBeenCalledTimes(1)
+        })
+      }
+    )
   })
 
   describe("PUBLISH handling (client → server)", () => {
