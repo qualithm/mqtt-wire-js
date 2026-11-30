@@ -161,6 +161,8 @@ export class MqttWire {
   private sessionEnded = false
   /** A protocol error or hook error is ending the session; later closes are no-ops. */
   private closing = false
+  /** Bumped by `reset()`, so a close still awaiting from an earlier session gives up. */
+  private generation = 0
   private clientKeepAlive = 0
 
   // Client info from CONNECT
@@ -283,6 +285,10 @@ export class MqttWire {
         await this.closeOnHookError(error)
         break
       }
+      if (this.isClosed()) {
+        // Another call closed the session while this one awaited a hook.
+        break
+      }
     }
   }
 
@@ -373,7 +379,9 @@ export class MqttWire {
   /**
    * Disconnect the client.
    *
-   * Sends DISCONNECT packet (MQTT 5.0) and cleans up state.
+   * Sends DISCONNECT packet (MQTT 5.0) and cleans up state. While an error is
+   * already closing the session, it returns at once and leaves the close to
+   * finish, so `onDisconnect` may run after it resolves.
    *
    * @param reasonCode - Disconnect reason (default: 0x00 normal)
    * @param properties - DISCONNECT properties
@@ -383,13 +391,17 @@ export class MqttWire {
     properties?: DisconnectPacket["properties"]
   ): Promise<void> {
     if (this.closing) {
-      // A protocol or hook error is already ending the session.
+      // An error or an earlier disconnect() is already ending the session.
       return
     }
     if (this.state !== "connected") {
       await this.endSession()
       return
     }
+    this.closing = true
+    this.stopKeepalive()
+    this.state = "disconnected"
+    const { generation } = this
 
     // MQTT 5.0: Send DISCONNECT packet
     if (this.protocolVersion === "5.0") {
@@ -406,6 +418,10 @@ export class MqttWire {
       }
     }
 
+    if (generation !== this.generation) {
+      // reset() ended this session while the DISCONNECT was in flight.
+      return
+    }
     await this.endSession()
   }
 
@@ -497,6 +513,7 @@ export class MqttWire {
     this.clientKeepAlive = packet.keepAlive
 
     // Call onConnect hook to get CONNACK
+    const { generation } = this
     let connack: ConnackPacket
     try {
       connack = await this.hooks.onConnect(packet)
@@ -510,6 +527,11 @@ export class MqttWire {
       }
       await this.sendPacket(errorConnack)
       await this.endSession(undefined, err instanceof Error ? err : new Error(String(err)))
+      return
+    }
+
+    if (this.isClosed() || generation !== this.generation) {
+      // The session ended while onConnect ran; don't revive it.
       return
     }
 
@@ -784,6 +806,7 @@ export class MqttWire {
       return
     }
     this.closing = true
+    const { generation } = this
     const sendDisconnect =
       reasonCode !== undefined && this.state === "connected" && this.protocolVersion === "5.0"
     this.stopKeepalive()
@@ -791,6 +814,10 @@ export class MqttWire {
 
     if (sendDisconnect) {
       await this.sendFinal({ type: PacketType.DISCONNECT, reasonCode })
+      if (generation !== this.generation) {
+        // reset() ended this session while the DISCONNECT was in flight.
+        return
+      }
     }
 
     this.reportHookError(error)
@@ -838,6 +865,11 @@ export class MqttWire {
         await this.hooks.onDisconnect()
       }
     }
+  }
+
+  /** The session has ended or is closing. A method, so a check after an await isn't narrowed away. */
+  private isClosed(): boolean {
+    return this.closing || this.sessionEnded
   }
 
   private reportHookError(thrown: unknown): void {
@@ -928,6 +960,7 @@ export class MqttWire {
     this.endSession().catch((error: unknown) => {
       this.reportHookError(error)
     })
+    this.generation += 1
     this.sessionStarted = false
     this.sessionEnded = false
     this.closing = false

@@ -127,7 +127,8 @@ as its second argument. Close the transport there.
 When an error ends the session, the hooks run in this order: `onSend` with the DISCONNECT (MQTT 5.0
 only), then `onError`, then `onDisconnect`. The wire waits up to `closeTimeoutMs` (5000 ms by
 default) for that `onSend`, so a transport that never drains can't hold the session open. A throw
-from `onError` or `onDisconnect` is caught, and a second error during the close is ignored.
+from `onDisconnect` goes to `onError`, and a throw from `onError` is dropped. An error that arrives
+while the session is closing doesn't start a second close.
 
 `onDisconnect` runs exactly once per session, on every version and however the session ends: a
 client DISCONNECT (passed as the first argument), a refused CONNECT, a protocol error or keepalive

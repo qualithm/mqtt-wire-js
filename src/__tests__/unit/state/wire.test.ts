@@ -1635,3 +1635,162 @@ describe("MqttWire error close", () => {
     expect(events.map((e) => e.split(":")[0])).toEqual(["disconnect", "onError", "onDisconnect"])
   })
 })
+
+describe("MqttWire close races", () => {
+  /** A reserved packet type: every version refuses it as malformed. */
+  const MALFORMED = new Uint8Array([0x00, 0x00])
+
+  /** A promise and the function that settles it. */
+  function deferred(): { promise: Promise<void>; resolve: () => void } {
+    let resolve: () => void = () => undefined
+    const promise = new Promise<void>((settle) => {
+      resolve = settle
+    })
+    return { promise, resolve }
+  }
+
+  function isDisconnect(data: Uint8Array): boolean {
+    const decoded = decodePacket(data, "5.0")
+    return decoded.ok && decoded.value.packet.type === PacketType.DISCONNECT
+  }
+
+  it("gives up an error close that reset() overtook, leaving the next session alone", async () => {
+    vi.useFakeTimers()
+    try {
+      const onError = vi.fn()
+      const onDisconnect = vi.fn()
+      let hang = true
+      const wire = new MqttWire(
+        {
+          onConnect: () => ({ type: PacketType.CONNACK, sessionPresent: false, reasonCode: 0x00 }),
+          onSend: (data): void | Promise<void> =>
+            hang && isDisconnect(data) ? new Promise<void>(() => undefined) : undefined,
+          onError,
+          onDisconnect
+        },
+        { closeTimeoutMs: 1_000 }
+      )
+      await connectClient(wire)
+      const closing = wire.receive(MALFORMED)
+
+      wire.reset()
+      expect(onDisconnect).toHaveBeenCalledTimes(1)
+      hang = false
+      await connectClient(wire)
+      expect(wire.connectionState).toBe("connected")
+
+      await vi.advanceTimersByTimeAsync(1_000)
+      await closing
+
+      expect(wire.connectionState).toBe("connected")
+      expect(onError).not.toHaveBeenCalled()
+      expect(onDisconnect).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("sends one DISCONNECT when an error arrives during disconnect()", async () => {
+    const pending = deferred()
+    let disconnects = 0
+    const onError = vi.fn()
+    const onDisconnect = vi.fn()
+    const wire = new MqttWire({
+      onConnect: () => ({ type: PacketType.CONNACK, sessionPresent: false, reasonCode: 0x00 }),
+      onSend: async (data) => {
+        if (isDisconnect(data)) {
+          disconnects += 1
+          await pending.promise
+        }
+      },
+      onError,
+      onDisconnect
+    })
+    await connectClient(wire)
+
+    const closing = wire.disconnect()
+    await wire.receive(MALFORMED)
+    pending.resolve()
+    await closing
+
+    expect(disconnects).toBe(1)
+    expect(onError).not.toHaveBeenCalled()
+    expect(onDisconnect).toHaveBeenCalledTimes(1)
+  })
+
+  it("stops a receive() paused in a hook once another call closes the session", async () => {
+    vi.useFakeTimers()
+    try {
+      const pending = deferred()
+      const onPublish = vi.fn(async () => {
+        await pending.promise
+      })
+      const wire = new MqttWire(
+        {
+          onConnect: () => ({ type: PacketType.CONNACK, sessionPresent: false, reasonCode: 0x00 }),
+          // The DISCONNECT hangs, so the close holds the framer's leftover bytes.
+          onSend: (data): void | Promise<void> =>
+            isDisconnect(data) ? new Promise<void>(() => undefined) : undefined,
+          onPublish
+        },
+        { closeTimeoutMs: 1_000 }
+      )
+      await connectClient(wire)
+      const publish = (topic: string): Uint8Array =>
+        encodePacket(
+          {
+            type: PacketType.PUBLISH,
+            topic,
+            payload: new Uint8Array([1]),
+            qos: 0,
+            retain: false,
+            dup: false
+          },
+          "5.0"
+        )
+      const late = publish("c")
+      const chunk = new Uint8Array(MALFORMED.length + late.length)
+      chunk.set(MALFORMED)
+      chunk.set(late, MALFORMED.length)
+
+      const paused = wire.receive(publish("a"))
+      const closing = wire.receive(chunk)
+      pending.resolve()
+      await paused
+
+      expect(onPublish).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(1_000)
+      await closing
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("doesn't revive a session that ended while onConnect ran", async () => {
+    vi.useFakeTimers()
+    try {
+      const pending = deferred()
+      const sent: Uint8Array[] = []
+      const wire = new MqttWire({
+        onConnect: async (): Promise<ConnackPacket> => {
+          await pending.promise
+          return { type: PacketType.CONNACK, sessionPresent: false, reasonCode: 0x00 }
+        },
+        onSend: (data) => {
+          sent.push(data)
+        }
+      })
+
+      const connecting = connectClient(wire, { keepAlive: 1 })
+      await wire.receive(MALFORMED)
+      pending.resolve()
+      await connecting
+
+      expect(wire.connectionState).toBe("disconnected")
+      expect(sent).toEqual([])
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
