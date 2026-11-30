@@ -223,7 +223,12 @@ export type OnDisconnectHook = (packet?: DisconnectPacket, reason?: Error) => vo
 export type OnSendHook = (data: Uint8Array) => void | Promise<void>
 
 /**
- * Hook called on protocol errors.
+ * Hook called once when a protocol error, a keepalive timeout or a throwing
+ * hook ends the session, and for a throw from `onDisconnect` itself. On a
+ * connected MQTT 5.0 session it runs after the wire has handed its
+ * reason-coded DISCONNECT to `onSend` (or waited `closeTimeoutMs` for it), so the
+ * hook may close the transport. `onDisconnect` runs after it. A throw from
+ * this hook is caught and dropped.
  */
 export type OnErrorHook = (error: Error) => void
 
@@ -243,7 +248,7 @@ export type LifecycleHooks = {
   onDisconnect?: OnDisconnectHook
   /** Called when packet ready to send to client (required) */
   onSend: OnSendHook
-  /** Called on protocol errors */
+  /** Called when an error ends the session, after its DISCONNECT is sent */
   onError?: OnErrorHook
 }
 
@@ -274,6 +279,12 @@ export type MqttWireOptions = {
    * delivery.
    */
   readonly pubackAfterDelivery?: boolean
+  /**
+   * How long, in milliseconds, a session that an error is closing waits for
+   * `onSend` to take its final DISCONNECT before it ends anyway. A transport
+   * that never drains can't hold the session open.
+   */
+  readonly closeTimeoutMs?: number
 }
 
 /**
@@ -285,5 +296,6 @@ export const DEFAULT_WIRE_OPTIONS: Required<MqttWireOptions> = {
   keepAliveMultiplier: 1.5,
   retryInterval: 5000,
   maxRetries: 3,
-  pubackAfterDelivery: false
+  pubackAfterDelivery: false,
+  closeTimeoutMs: 5000
 }

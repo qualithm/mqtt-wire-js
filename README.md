@@ -124,6 +124,11 @@ on a hook that throws: either one goes to `onError` and ends the session, with D
 5.0 (0x80 for a hook error) and a plain close on 3.1.1, and then `onDisconnect` runs with the error
 as its second argument. Close the transport there.
 
+When an error ends the session, the hooks run in this order: `onSend` with the DISCONNECT (MQTT 5.0
+only), then `onError`, then `onDisconnect`. The wire waits up to `closeTimeoutMs` (5000 ms by
+default) for that `onSend`, so a transport that never drains can't hold the session open. A throw
+from `onError` or `onDisconnect` is caught, and a second error during the close is ignored.
+
 `onDisconnect` runs exactly once per session, on every version and however the session ends: a
 client DISCONNECT (passed as the first argument), a refused CONNECT, a protocol error or keepalive
 timeout, a hook that threw (the error as the second argument), or your own `disconnect()` or
@@ -158,7 +163,11 @@ const wire = new MqttWire({
         code: error.code
       })
     }
-    socket.destroy()
+  },
+
+  // Runs after the DISCONNECT is written, so ending the socket here doesn't drop it
+  onDisconnect: () => {
+    socket.end()
   }
 })
 
