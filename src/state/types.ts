@@ -28,6 +28,7 @@ import type { ReasonCode } from "../types.js"
 export type ConnectionState =
   | "awaiting-connect" // Waiting for client CONNECT
   | "connected" // CONNACK sent, session active
+  | "disconnecting" // Ending: only the server's DISCONNECT may still go out
   | "disconnected" // Connection closed
 
 /**
@@ -156,12 +157,31 @@ export type InboundFlow = QoS1InboundFlow | QoS2InboundFlow
 // -----------------------------------------------------------------------------
 
 /**
+ * What the wire passes a packet hook beside the packet.
+ */
+export type HookContext = {
+  /**
+   * Aborts when the session ends, however it ends (`reset()` included), while
+   * the wire is waiting on the hook to answer: `onConnect`, `onSubscribe`,
+   * `onUnsubscribe`, and `onPublish` for a QoS 1 message under
+   * `pubackAfterDelivery`. Pass it to the hook's own I/O. Whatever a hook
+   * returns or throws after it aborts is discarded: no acknowledgement is sent
+   * for it. For a delivery the wire doesn't wait on (QoS 0, or a message it has
+   * already acknowledged) it never aborts, since the client won't resend it.
+   */
+  readonly signal: AbortSignal
+}
+
+/**
  * Hook called when client sends CONNECT.
  *
  * Validates the connection request and returns CONNACK.
  * Throw an error to reject the connection.
  */
-export type OnConnectHook = (packet: ConnectPacket) => ConnackPacket | Promise<ConnackPacket>
+export type OnConnectHook = (
+  packet: ConnectPacket,
+  context: HookContext
+) => ConnackPacket | Promise<ConnackPacket>
 
 /**
  * How a publish hook answers a QoS 1 PUBLISH under `pubackAfterDelivery`.
@@ -186,7 +206,8 @@ export type PublishOutcome = {
  * The packet's topic is already resolved from topic alias if applicable.
  */
 export type OnPublishHook = (
-  packet: PublishPacket
+  packet: PublishPacket,
+  context: HookContext
   // void keeps existing hooks typed `Promise<void>` assignable.
   // eslint-disable-next-line @typescript-eslint/no-invalid-void-type
 ) => void | PublishOutcome | Promise<void | PublishOutcome>
@@ -196,7 +217,10 @@ export type OnPublishHook = (
  *
  * Returns SUBACK with granted QoS or failure codes.
  */
-export type OnSubscribeHook = (packet: SubscribePacket) => SubackPacket | Promise<SubackPacket>
+export type OnSubscribeHook = (
+  packet: SubscribePacket,
+  context: HookContext
+) => SubackPacket | Promise<SubackPacket>
 
 /**
  * Hook called when client sends UNSUBSCRIBE.
@@ -204,14 +228,16 @@ export type OnSubscribeHook = (packet: SubscribePacket) => SubackPacket | Promis
  * Returns UNSUBACK with success/failure codes.
  */
 export type OnUnsubscribeHook = (
-  packet: UnsubscribePacket
+  packet: UnsubscribePacket,
+  context: HookContext
 ) => UnsubackPacket | Promise<UnsubackPacket>
 
 /**
  * Hook called once when a session ends, however it ends: a client DISCONNECT
  * (`packet`), a refused CONNECT, a protocol error or keepalive timeout, a hook
  * that threw (`reason`), or a local `disconnect()` or `reset()`. It runs after
- * any DISCONNECT the server sends, so it is the place to close the transport.
+ * `onSend` has taken any DISCONNECT the server sends (after an error, after at
+ * most `closeTimeoutMs`), so it is the place to close the transport.
  * A session starts when `receive()` first gets bytes; `reset()` on a wire that
  * never received any doesn't call it.
  */
@@ -223,7 +249,12 @@ export type OnDisconnectHook = (packet?: DisconnectPacket, reason?: Error) => vo
 export type OnSendHook = (data: Uint8Array) => void | Promise<void>
 
 /**
- * Hook called on protocol errors.
+ * Hook called once when a protocol error, a keepalive timeout or a throwing
+ * hook ends the session, and for a throw from `onDisconnect` itself. On a
+ * connected MQTT 5.0 session it runs after the wire has handed its
+ * reason-coded DISCONNECT to `onSend` (or waited `closeTimeoutMs` for it), so the
+ * hook may close the transport. `onDisconnect` runs after it. A throw from
+ * this hook is caught and dropped.
  */
 export type OnErrorHook = (error: Error) => void
 
@@ -243,7 +274,7 @@ export type LifecycleHooks = {
   onDisconnect?: OnDisconnectHook
   /** Called when packet ready to send to client (required) */
   onSend: OnSendHook
-  /** Called on protocol errors */
+  /** Called when an error ends the session, after its DISCONNECT is sent */
   onError?: OnErrorHook
 }
 
@@ -274,6 +305,13 @@ export type MqttWireOptions = {
    * delivery.
    */
   readonly pubackAfterDelivery?: boolean
+  /**
+   * How long, in milliseconds, a session that `disconnect()` or an error is
+   * closing waits for `onSend` to take its final DISCONNECT before it ends
+   * anyway. A transport
+   * that never drains can't hold the session open.
+   */
+  readonly closeTimeoutMs?: number
 }
 
 /**
@@ -285,5 +323,6 @@ export const DEFAULT_WIRE_OPTIONS: Required<MqttWireOptions> = {
   keepAliveMultiplier: 1.5,
   retryInterval: 5000,
   maxRetries: 3,
-  pubackAfterDelivery: false
+  pubackAfterDelivery: false,
+  closeTimeoutMs: 5000
 }

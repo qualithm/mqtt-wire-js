@@ -30,6 +30,7 @@ import { TopicAliasError, TopicAliasManager } from "./state/topic-alias.js"
 import {
   type ConnectionState,
   DEFAULT_WIRE_OPTIONS,
+  type HookContext,
   type LifecycleHooks,
   type MqttWireOptions,
   type PublishOutcome
@@ -83,6 +84,12 @@ export class StateError extends Error {
     this.state = state
   }
 }
+
+/**
+ * The context for a delivery the wire doesn't wait on (QoS 0, or one already
+ * acknowledged): its signal never aborts, since the client won't send it again.
+ */
+const DELIVERED: HookContext = { signal: new AbortController().signal }
 
 // -----------------------------------------------------------------------------
 // MqttWire (Server-Side)
@@ -159,6 +166,12 @@ export class MqttWire {
   private sessionStarted = false
   /** `onDisconnect` has run for this session. */
   private sessionEnded = false
+  /** A protocol error or hook error is ending the session; later closes are no-ops. */
+  private closing = false
+  /** Bumped by `reset()`, so a close still awaiting from an earlier session gives up. */
+  private generation = 0
+  /** Aborts the hooks in flight when the session ends; replaced by `reset()`. */
+  private hookAbort = new AbortController()
   private clientKeepAlive = 0
 
   // Client info from CONNECT
@@ -249,12 +262,13 @@ export class MqttWire {
    * @param data - Incoming data chunk
    */
   async receive(data: Uint8Array): Promise<void> {
-    if (this.sessionEnded) {
+    if (this.sessionEnded || this.closing) {
       return
     }
     this.sessionStarted = true
     this.framer.push(data)
     this.lastActivity = Date.now()
+    const { generation } = this
 
     for (
       let frame = this.framer.read();
@@ -270,15 +284,23 @@ export class MqttWire {
       const decodeResult = decodePacket(frame.packetData, this.protocolVersion)
       if (!decodeResult.ok) {
         await this.handleProtocolError(protocolErrorFromDecode(decodeResult.error))
-        continue
+        break
       }
 
       try {
         await this.handlePacket(decodeResult.value.packet)
       } catch (error) {
+        if (generation !== this.generation) {
+          // reset() ended this session while the hook ran; its error is discarded.
+          return
+        }
         // A hook threw. End the session rather than reject: the rest of this
         // chunk belongs to a connection the consumer can no longer trust.
         await this.closeOnHookError(error)
+        break
+      }
+      if (this.isClosed() || generation !== this.generation) {
+        // Another call closed the session while this one awaited a hook.
         break
       }
     }
@@ -371,7 +393,10 @@ export class MqttWire {
   /**
    * Disconnect the client.
    *
-   * Sends DISCONNECT packet (MQTT 5.0) and cleans up state.
+   * Sends DISCONNECT packet (MQTT 5.0), waiting at most `closeTimeoutMs` for
+   * `onSend`, and cleans up state. While an error is
+   * already closing the session, it returns at once and leaves the close to
+   * finish, so `onDisconnect` may run after it resolves.
    *
    * @param reasonCode - Disconnect reason (default: 0x00 normal)
    * @param properties - DISCONNECT properties
@@ -380,10 +405,19 @@ export class MqttWire {
     reasonCode: ReasonCode = 0x00,
     properties?: DisconnectPacket["properties"]
   ): Promise<void> {
+    if (this.closing) {
+      // An error or an earlier disconnect() is already ending the session.
+      return
+    }
     if (this.state !== "connected") {
       await this.endSession()
       return
     }
+    this.closing = true
+    this.hookAbort.abort()
+    this.stopKeepalive()
+    this.state = "disconnecting"
+    const { generation } = this
 
     // MQTT 5.0: Send DISCONNECT packet
     if (this.protocolVersion === "5.0") {
@@ -393,13 +427,13 @@ export class MqttWire {
         properties
       }
 
-      try {
-        await this.sendPacket(packet)
-      } catch {
-        // Ignore send errors during disconnect
-      }
+      await this.sendFinal(packet)
     }
 
+    if (generation !== this.generation) {
+      // reset() ended this session while the DISCONNECT was in flight.
+      return
+    }
     await this.endSession()
   }
 
@@ -491,9 +525,11 @@ export class MqttWire {
     this.clientKeepAlive = packet.keepAlive
 
     // Call onConnect hook to get CONNACK
+    const { generation } = this
+    const { signal } = this.hookAbort
     let connack: ConnackPacket
     try {
-      connack = await this.hooks.onConnect(packet)
+      connack = await this.hooks.onConnect(packet, { signal })
     } catch (err) {
       // Hook rejected the connection
       const reasonCode = err instanceof ProtocolError ? err.reasonCode : 0x80
@@ -502,13 +538,26 @@ export class MqttWire {
         sessionPresent: false,
         reasonCode
       }
+      if (signal.aborted || generation !== this.generation) {
+        // The session ended while onConnect ran; the refusal has no one to reach.
+        return
+      }
       await this.sendPacket(errorConnack)
       await this.endSession(undefined, err instanceof Error ? err : new Error(String(err)))
       return
     }
 
+    if (signal.aborted || generation !== this.generation) {
+      // The session ended while onConnect ran; don't revive it.
+      return
+    }
+
     // Send CONNACK
     await this.sendPacket(connack)
+    if (this.isClosed() || generation !== this.generation) {
+      // disconnect() or reset() ended the session while the CONNACK was sent.
+      return
+    }
 
     // Check if connection was accepted
     if (connack.reasonCode >= 0x80) {
@@ -596,18 +645,20 @@ export class MqttWire {
       if (this.options.pubackAfterDelivery) {
         // Deliver, then acknowledge: a hook that throws skips the PUBACK, so
         // the client still holds the message and resends it.
+        const { signal } = this.hookAbort
         const outcome = this.hooks.onPublish
-          ? ((await this.hooks.onPublish(resolvedPacket)) ?? undefined)
+          ? ((await this.hooks.onPublish(resolvedPacket, { signal })) ?? undefined)
           : undefined
         const answer = this.pubackFor(puback, outcome)
-        if (answer !== undefined) {
+        // The hook may have ended the session; nothing follows its DISCONNECT.
+        if (answer !== undefined && !signal.aborted && this.isConnected) {
           await this.sendPacket(answer)
         }
       } else {
         // QoS 1: Send PUBACK, then deliver
         await this.sendPacket(puback)
         if (this.hooks.onPublish) {
-          await this.hooks.onPublish(resolvedPacket)
+          await this.hooks.onPublish(resolvedPacket, DELIVERED)
         }
       }
     } else if (packet.qos === 2 && packet.packetId !== undefined) {
@@ -630,7 +681,7 @@ export class MqttWire {
     } else {
       // QoS 0: Deliver immediately
       if (this.hooks.onPublish) {
-        await this.hooks.onPublish(resolvedPacket)
+        await this.hooks.onPublish(resolvedPacket, DELIVERED)
       }
     }
   }
@@ -643,6 +694,9 @@ export class MqttWire {
   }
 
   private async handlePubrec(packet: PubrecPacket): Promise<void> {
+    if (!this.isConnected) {
+      return
+    }
     const result = this.qosFlows.handlePubrec(packet, Date.now())
     if (result.success) {
       // Send PUBREL
@@ -655,6 +709,9 @@ export class MqttWire {
   }
 
   private async handlePubrel(packet: PubrelPacket): Promise<void> {
+    if (!this.isConnected) {
+      return
+    }
     const flow = this.qosFlows.handlePubrel(packet)
 
     // Send PUBCOMP
@@ -675,7 +732,7 @@ export class MqttWire {
           resolvedPacket = { ...flow.packet, topic }
         }
       }
-      await this.hooks.onPublish(resolvedPacket)
+      await this.hooks.onPublish(resolvedPacket, DELIVERED)
     }
   }
 
@@ -705,7 +762,11 @@ export class MqttWire {
     }
 
     // Call hook to get SUBACK
-    const suback = await this.hooks.onSubscribe(packet)
+    const { signal } = this.hookAbort
+    const suback = await this.hooks.onSubscribe(packet, { signal })
+    if (signal.aborted || !this.isConnected) {
+      return
+    }
     await this.sendPacket(suback)
   }
 
@@ -728,7 +789,11 @@ export class MqttWire {
     }
 
     // Call hook to get UNSUBACK
-    const unsuback = await this.hooks.onUnsubscribe(packet)
+    const { signal } = this.hookAbort
+    const unsuback = await this.hooks.onUnsubscribe(packet, { signal })
+    if (signal.aborted || !this.isConnected) {
+      return
+    }
     await this.sendPacket(unsuback)
   }
 
@@ -749,8 +814,8 @@ export class MqttWire {
   // ---------------------------------------------------------------------------
 
   /**
-   * End the session after a hook threw: report the error, send DISCONNECT
-   * 0x80 on 5.0 unless sending is what failed, clear state, and tell the
+   * End the session after a hook threw: send DISCONNECT 0x80 on 5.0 unless
+   * sending is what failed, then report the error, clear state, and tell the
    * consumer the connection is closed. The client resends unacknowledged QoS
    * messages when it reconnects.
    */
@@ -758,47 +823,62 @@ export class MqttWire {
     const error = thrown instanceof Error ? thrown : new Error(String(thrown))
     const sendFailed = thrown === this.lastSendError
     this.lastSendError = undefined
-
-    try {
-      this.hooks.onError?.(error)
-    } catch {
-      // The session is closing either way.
-    }
-
-    if (this.state === "connected" && this.protocolVersion === "5.0" && !sendFailed) {
-      try {
-        await this.sendPacket({ type: PacketType.DISCONNECT, reasonCode: 0x80 })
-      } catch {
-        // The transport is going away; the close below still happens.
-      }
-    }
-
-    try {
-      await this.endSession(undefined, error)
-    } catch {
-      // Already closed; nothing further to undo.
-    }
+    await this.closeWithError(error, sendFailed ? undefined : 0x80)
   }
 
   private async handleProtocolError(error: ProtocolError): Promise<void> {
-    if (this.hooks.onError) {
-      this.hooks.onError(error)
-    }
+    await this.closeWithError(error, error.reasonCode)
+  }
 
-    // Send DISCONNECT with reason code if connected (5.0 only)
-    if (this.state === "connected" && this.protocolVersion === "5.0") {
-      try {
-        await this.sendPacket({ type: PacketType.DISCONNECT, reasonCode: error.reasonCode })
-      } catch {
-        // Ignore errors during error handling disconnect
+  /**
+   * End the session for `error`, once. The wire stops the keepalive and stops
+   * reading before its first await, so a timer tick or a late chunk can't start
+   * a second close. On a connected 5.0 session it sends DISCONNECT with
+   * `reasonCode`, waiting at most `closeTimeoutMs` for `onSend`. Only then does
+   * `onError` run, so the hook may close the transport, and `onDisconnect`
+   * runs last. Neither hook's throw escapes.
+   */
+  private async closeWithError(error: Error, reasonCode: ReasonCode | undefined): Promise<void> {
+    if (this.closing || this.sessionEnded) {
+      return
+    }
+    this.closing = true
+    this.hookAbort.abort()
+    const { generation } = this
+    const sendDisconnect =
+      reasonCode !== undefined && this.state === "connected" && this.protocolVersion === "5.0"
+    this.stopKeepalive()
+    this.state = "disconnecting"
+
+    if (sendDisconnect) {
+      await this.sendFinal({ type: PacketType.DISCONNECT, reasonCode })
+      if (generation !== this.generation) {
+        // reset() ended this session while the DISCONNECT was in flight.
+        return
       }
     }
+
+    this.reportHookError(error)
 
     try {
       await this.endSession(undefined, error)
     } catch (hookError) {
-      // The keepalive timer runs this unawaited, so a throwing hook is reported, not raised.
       this.reportHookError(hookError)
+    }
+  }
+
+  /** Send the session's last packet, giving up after `closeTimeoutMs`; errors are dropped. */
+  private async sendFinal(packet: DisconnectPacket): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timedOut = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, this.options.closeTimeoutMs)
+    })
+    try {
+      await Promise.race([this.sendPacket(packet), timedOut])
+    } catch {
+      // The transport is going away; the close still happens.
+    } finally {
+      clearTimeout(timer)
     }
   }
 
@@ -823,6 +903,11 @@ export class MqttWire {
         await this.hooks.onDisconnect()
       }
     }
+  }
+
+  /** The session has ended or is closing. A method, so a check after an await isn't narrowed away. */
+  private isClosed(): boolean {
+    return this.closing || this.sessionEnded
   }
 
   private reportHookError(thrown: unknown): void {
@@ -857,7 +942,11 @@ export class MqttWire {
 
         // If no activity for 1.5x keepalive, consider connection dead
         if (elapsed >= timeout) {
-          void this.handleProtocolError(new ProtocolError("keepalive timeout", 0x8d))
+          this.handleProtocolError(new ProtocolError("keepalive timeout", 0x8d)).catch(
+            (error: unknown) => {
+              this.reportHookError(error)
+            }
+          )
         }
       },
       Math.floor(intervalMs / 2)
@@ -875,7 +964,19 @@ export class MqttWire {
   // Packet Sending
   // ---------------------------------------------------------------------------
 
+  /**
+   * Hand a packet to `onSend`. Only a live session sends freely: before it, the
+   * CONNACK alone may go out, and while it ends, the server's DISCONNECT alone.
+   *
+   * @throws {StateError} when the state allows no such packet
+   */
   private async sendPacket(packet: MqttPacket): Promise<void> {
+    if (!this.maySend(packet)) {
+      throw new StateError(
+        `cannot send packet type ${String(packet.type)} in state ${this.state}`,
+        this.state
+      )
+    }
     const data = encodePacket(packet, this.protocolVersion)
     this.lastActivity = Date.now()
     try {
@@ -887,11 +988,25 @@ export class MqttWire {
     }
   }
 
+  private maySend(packet: MqttPacket): boolean {
+    switch (this.state) {
+      case "connected":
+        return true
+      case "awaiting-connect":
+        return packet.type === PacketType.CONNACK
+      case "disconnecting":
+        return packet.type === PacketType.DISCONNECT
+      case "disconnected":
+        return false
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Cleanup
   // ---------------------------------------------------------------------------
 
   private cleanup(): void {
+    this.hookAbort.abort()
     this.state = "disconnected"
     this.stopKeepalive()
     this.framer.clear()
@@ -909,8 +1024,11 @@ export class MqttWire {
     this.endSession().catch((error: unknown) => {
       this.reportHookError(error)
     })
+    this.generation += 1
+    this.hookAbort = new AbortController()
     this.sessionStarted = false
     this.sessionEnded = false
+    this.closing = false
     this.qosFlows.clear()
     this.packetIds.reset()
     this.clientReceiveMaximum = 65535

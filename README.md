@@ -117,12 +117,47 @@ the client resends it when it reconnects. To refuse one message and keep the ses
 const wire = new MqttWire(hooks, { pubackAfterDelivery: true })
 ```
 
+### Cancel hook work when the session ends
+
+`onConnect`, `onPublish`, `onSubscribe` and `onUnsubscribe` receive a second argument with a
+`signal`. While the wire waits on a hook to answer (a CONNECT, a SUBSCRIBE, an UNSUBSCRIBE, or a QoS
+1 PUBLISH under `pubackAfterDelivery`), the signal aborts when the session ends, however it ends.
+Pass it to the hook's own I/O. Whatever a hook returns or throws after the signal aborts is
+discarded, so no CONNACK or acknowledgement goes out for it. A delivery the wire doesn't wait on
+(QoS 0, or a message already acknowledged) gets a signal that never aborts, since the client won't
+resend it. The next session gets a fresh signal.
+
+```ts
+import { MqttWire, PacketType } from "@qualithm/mqtt-wire"
+
+// lookUpDevice is your own data access; it takes the signal to cancel its request.
+const wire = new MqttWire({
+  onConnect: async (connect, { signal }) => {
+    const device = await lookUpDevice(connect.clientId, { signal })
+    return { type: PacketType.CONNACK, sessionPresent: false, reasonCode: device ? 0x00 : 0x87 }
+  },
+  onSend: (data) => {
+    socket.write(data)
+  }
+})
+```
+
 ### Error Handling
 
 MqttWire uses lifecycle hooks for error reporting. `receive()` does not reject on protocol errors or
 on a hook that throws: either one goes to `onError` and ends the session, with DISCONNECT on MQTT
 5.0 (0x80 for a hook error) and a plain close on 3.1.1, and then `onDisconnect` runs with the error
 as its second argument. Close the transport there.
+
+When an error ends the session, the hooks run in this order: `onSend` with the DISCONNECT (MQTT 5.0
+only), then `onError`, then `onDisconnect`. The wire waits up to `closeTimeoutMs` (5000 ms by
+default) for that `onSend`, so a transport that never drains can't hold the session open. A throw
+from `onDisconnect` goes to `onError`, and a throw from `onError` is dropped. An error that arrives
+while the session is closing doesn't start a second close.
+
+While a session ends, `connectionState` reads `disconnecting`: the wire sends its DISCONNECT and
+nothing else. `publish()` rejects with a `StateError`, and acknowledgements for hooks still running
+are dropped. The state is `disconnected` by the time `onDisconnect` runs.
 
 `onDisconnect` runs exactly once per session, on every version and however the session ends: a
 client DISCONNECT (passed as the first argument), a refused CONNECT, a protocol error or keepalive
@@ -158,7 +193,11 @@ const wire = new MqttWire({
         code: error.code
       })
     }
-    socket.destroy()
+  },
+
+  // Runs after the DISCONNECT is written, so ending the socket here doesn't drop it
+  onDisconnect: () => {
+    socket.end()
   }
 })
 
