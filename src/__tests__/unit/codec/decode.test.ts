@@ -616,6 +616,32 @@ describe("decodePacket", () => {
       expect(result.error.message).toContain("invalid protocol name")
     })
 
+    it("keeps a peer's invalid protocol name out of the decode error", () => {
+      const name = new TextEncoder().encode("PEER-CHOSEN-TEXT")
+      const bytes = new Uint8Array([
+        0x10, // CONNECT packet type
+        2 + name.length + 8, // remaining length
+        0x00,
+        name.length,
+        ...name,
+        0x04, // protocol level 4 (3.1.1)
+        0x02, // connect flags (clean start)
+        0x00,
+        0x3c, // keep alive 60
+        0x00,
+        0x02,
+        0x69,
+        0x64 // client ID "id"
+      ])
+      const result = decodePacket(bytes, "3.1.1")
+      expect(result.ok).toBe(false)
+      if (result.ok) {
+        return
+      }
+      expect(result.error.message).toBe("invalid protocol name")
+      expect(result.error.message).not.toContain("PEER-CHOSEN-TEXT")
+    })
+
     it("returns error for unsupported protocol level in CONNECT", () => {
       // CONNECT with protocol level 3 (unsupported)
       const bytes = new Uint8Array([
