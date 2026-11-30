@@ -210,7 +210,8 @@ describe("MqttWire (Server-Side)", () => {
         expect.objectContaining({
           topic: "test/topic",
           qos: 0
-        })
+        }),
+        { signal: expect.any(AbortSignal) as AbortSignal }
       )
     })
 
@@ -450,7 +451,8 @@ describe("MqttWire (Server-Side)", () => {
         expect.objectContaining({
           topic: "test/topic",
           qos: 2
-        })
+        }),
+        { signal: expect.any(AbortSignal) as AbortSignal }
       )
     })
   })
@@ -524,7 +526,8 @@ describe("MqttWire (Server-Side)", () => {
           subscriptions: expect.arrayContaining([
             expect.objectContaining({ topicFilter: "test/#" })
           ])
-        })
+        }),
+        { signal: expect.any(AbortSignal) as AbortSignal }
       )
       expect(sentPackets.length).toBe(initialPackets + 1) // SUBACK sent
     })
@@ -569,7 +572,8 @@ describe("MqttWire (Server-Side)", () => {
         expect.objectContaining({
           packetId: 1,
           topicFilters: ["test/#", "other/+"]
-        })
+        }),
+        { signal: expect.any(AbortSignal) as AbortSignal }
       )
       expect(sentPackets.length).toBe(initialPackets + 1) // UNSUBACK sent
     })
@@ -2053,5 +2057,144 @@ describe("MqttWire disconnecting", () => {
     await receivePacket(wire, { type: PacketType.PUBREL, packetId: 1, reasonCode: 0x00 })
     await receivePacket(wire, { type: PacketType.PUBREC, packetId: 1, reasonCode: 0x00 })
     expect(sent).toEqual([])
+  })
+})
+
+describe("MqttWire hook abort signal", () => {
+  /** A promise and the function that settles it. */
+  function deferred<T = void>(): { promise: Promise<T>; resolve: (value: T) => void } {
+    let resolve: (value: T) => void = () => undefined
+    const promise = new Promise<T>((settle) => {
+      resolve = settle
+    })
+    return { promise, resolve }
+  }
+
+  const accepted: ConnackPacket = {
+    type: PacketType.CONNACK,
+    sessionPresent: false,
+    reasonCode: 0x00
+  }
+
+  it("leaves the wire awaiting CONNECT when reset() overtakes a pending onConnect", async () => {
+    vi.useFakeTimers()
+    try {
+      const pending = deferred<ConnackPacket>()
+      const { wire, sentPackets } = createWire({ onConnect: async () => pending.promise })
+
+      const connecting = connectClient(wire, { keepAlive: 1 })
+      await Promise.resolve()
+      wire.reset()
+      pending.resolve(accepted)
+      await connecting
+
+      expect(wire.connectionState).toBe("awaiting-connect")
+      expect(wire.clientId).toBeNull()
+      expect(sentPackets).toEqual([])
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("sends no PUBACK for an onPublish that reset() overtook", async () => {
+    const pending = deferred()
+    const { wire, sentPackets } = createWire(
+      { onPublish: async () => pending.promise },
+      { pubackAfterDelivery: true }
+    )
+    await connectClient(wire)
+    const before = sentPackets.length
+
+    const publishing = receivePacket(wire, {
+      type: PacketType.PUBLISH,
+      topic: "t",
+      packetId: 3,
+      payload: new Uint8Array([1]),
+      qos: 1,
+      retain: false,
+      dup: false
+    })
+    await Promise.resolve()
+    wire.reset()
+    pending.resolve()
+    await publishing
+
+    expect(sentPackets.length).toBe(before)
+  })
+
+  it("aborts the hook's signal on reset() and hands the next session a fresh one", async () => {
+    const signals: AbortSignal[] = []
+    const { wire } = createWire({
+      onConnect: (_packet, { signal }) => {
+        signals.push(signal)
+        return accepted
+      }
+    })
+    await connectClient(wire)
+    expect(signals.at(0)?.aborted).toBe(false)
+
+    wire.reset()
+    expect(signals.at(0)?.aborted).toBe(true)
+
+    await connectClient(wire)
+    expect(signals.at(1)?.aborted).toBe(false)
+  })
+
+  it("aborts the hook's signal when the session ends", async () => {
+    const signals: AbortSignal[] = []
+    const onSubscribe = vi.fn((packet: SubscribePacket, { signal }: { signal: AbortSignal }) => {
+      signals.push(signal)
+      return { type: PacketType.SUBACK, packetId: packet.packetId, reasonCodes: [0x00] } as const
+    })
+    const { wire } = createWire({ onSubscribe })
+    await connectClient(wire)
+    await receivePacket(wire, {
+      type: PacketType.SUBSCRIBE,
+      packetId: 1,
+      subscriptions: [
+        {
+          topicFilter: "t",
+          options: { qos: 0, noLocal: false, retainAsPublished: false, retainHandling: 0 }
+        }
+      ]
+    })
+
+    await wire.disconnect()
+
+    expect(signals.at(0)?.aborted).toBe(true)
+  })
+
+  it("discards a hook's error after reset() instead of closing the next session", async () => {
+    const pending = deferred()
+    const onError = vi.fn()
+    const onDisconnect = vi.fn()
+    const { wire } = createWire({
+      onPublish: async (_packet, { signal }) => {
+        await pending.promise
+        signal.throwIfAborted()
+      },
+      onError,
+      onDisconnect
+    })
+    await connectClient(wire)
+
+    const publishing = receivePacket(wire, {
+      type: PacketType.PUBLISH,
+      topic: "t",
+      payload: new Uint8Array([1]),
+      qos: 0,
+      retain: false,
+      dup: false
+    })
+    await Promise.resolve()
+    wire.reset()
+    await connectClient(wire)
+    pending.resolve()
+    await publishing
+
+    expect(wire.connectionState).toBe("connected")
+    expect(onError).not.toHaveBeenCalled()
+    expect(onDisconnect).toHaveBeenCalledTimes(1)
   })
 })

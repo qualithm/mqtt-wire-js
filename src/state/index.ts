@@ -8,6 +8,7 @@
 export type {
   ConnectionState,
   ConnectionStateChange,
+  HookContext,
   InboundFlow,
   LifecycleHooks,
   MqttWireOptions,

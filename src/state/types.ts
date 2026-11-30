@@ -157,12 +157,27 @@ export type InboundFlow = QoS1InboundFlow | QoS2InboundFlow
 // -----------------------------------------------------------------------------
 
 /**
+ * What the wire passes a packet hook beside the packet.
+ */
+export type HookContext = {
+  /**
+   * Aborts when the session ends: `reset()`, `disconnect()`, a protocol error
+   * or a hook error. Pass it to the hook's own I/O. Whatever a hook returns or
+   * throws after it aborts is discarded: no acknowledgement is sent for it.
+   */
+  readonly signal: AbortSignal
+}
+
+/**
  * Hook called when client sends CONNECT.
  *
  * Validates the connection request and returns CONNACK.
  * Throw an error to reject the connection.
  */
-export type OnConnectHook = (packet: ConnectPacket) => ConnackPacket | Promise<ConnackPacket>
+export type OnConnectHook = (
+  packet: ConnectPacket,
+  context: HookContext
+) => ConnackPacket | Promise<ConnackPacket>
 
 /**
  * How a publish hook answers a QoS 1 PUBLISH under `pubackAfterDelivery`.
@@ -187,7 +202,8 @@ export type PublishOutcome = {
  * The packet's topic is already resolved from topic alias if applicable.
  */
 export type OnPublishHook = (
-  packet: PublishPacket
+  packet: PublishPacket,
+  context: HookContext
   // void keeps existing hooks typed `Promise<void>` assignable.
   // eslint-disable-next-line @typescript-eslint/no-invalid-void-type
 ) => void | PublishOutcome | Promise<void | PublishOutcome>
@@ -197,7 +213,10 @@ export type OnPublishHook = (
  *
  * Returns SUBACK with granted QoS or failure codes.
  */
-export type OnSubscribeHook = (packet: SubscribePacket) => SubackPacket | Promise<SubackPacket>
+export type OnSubscribeHook = (
+  packet: SubscribePacket,
+  context: HookContext
+) => SubackPacket | Promise<SubackPacket>
 
 /**
  * Hook called when client sends UNSUBSCRIBE.
@@ -205,7 +224,8 @@ export type OnSubscribeHook = (packet: SubscribePacket) => SubackPacket | Promis
  * Returns UNSUBACK with success/failure codes.
  */
 export type OnUnsubscribeHook = (
-  packet: UnsubscribePacket
+  packet: UnsubscribePacket,
+  context: HookContext
 ) => UnsubackPacket | Promise<UnsubackPacket>
 
 /**
