@@ -161,9 +161,13 @@ export type InboundFlow = QoS1InboundFlow | QoS2InboundFlow
  */
 export type HookContext = {
   /**
-   * Aborts when the session ends: `reset()`, `disconnect()`, a protocol error
-   * or a hook error. Pass it to the hook's own I/O. Whatever a hook returns or
-   * throws after it aborts is discarded: no acknowledgement is sent for it.
+   * Aborts when the session ends, however it ends (`reset()` included), while
+   * the wire is waiting on the hook to answer: `onConnect`, `onSubscribe`,
+   * `onUnsubscribe`, and `onPublish` for a QoS 1 message under
+   * `pubackAfterDelivery`. Pass it to the hook's own I/O. Whatever a hook
+   * returns or throws after it aborts is discarded: no acknowledgement is sent
+   * for it. For a delivery the wire doesn't wait on (QoS 0, or a message it has
+   * already acknowledged) it never aborts, since the client won't resend it.
    */
   readonly signal: AbortSignal
 }

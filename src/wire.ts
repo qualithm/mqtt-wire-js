@@ -30,6 +30,7 @@ import { TopicAliasError, TopicAliasManager } from "./state/topic-alias.js"
 import {
   type ConnectionState,
   DEFAULT_WIRE_OPTIONS,
+  type HookContext,
   type LifecycleHooks,
   type MqttWireOptions,
   type PublishOutcome
@@ -83,6 +84,12 @@ export class StateError extends Error {
     this.state = state
   }
 }
+
+/**
+ * The context for a delivery the wire doesn't wait on (QoS 0, or one already
+ * acknowledged): its signal never aborts, since the client won't send it again.
+ */
+const DELIVERED: HookContext = { signal: new AbortController().signal }
 
 // -----------------------------------------------------------------------------
 // MqttWire (Server-Side)
@@ -651,7 +658,7 @@ export class MqttWire {
         // QoS 1: Send PUBACK, then deliver
         await this.sendPacket(puback)
         if (this.hooks.onPublish) {
-          await this.hooks.onPublish(resolvedPacket, { signal: this.hookAbort.signal })
+          await this.hooks.onPublish(resolvedPacket, DELIVERED)
         }
       }
     } else if (packet.qos === 2 && packet.packetId !== undefined) {
@@ -674,7 +681,7 @@ export class MqttWire {
     } else {
       // QoS 0: Deliver immediately
       if (this.hooks.onPublish) {
-        await this.hooks.onPublish(resolvedPacket, { signal: this.hookAbort.signal })
+        await this.hooks.onPublish(resolvedPacket, DELIVERED)
       }
     }
   }
@@ -725,7 +732,7 @@ export class MqttWire {
           resolvedPacket = { ...flow.packet, topic }
         }
       }
-      await this.hooks.onPublish(resolvedPacket, { signal: this.hookAbort.signal })
+      await this.hooks.onPublish(resolvedPacket, DELIVERED)
     }
   }
 

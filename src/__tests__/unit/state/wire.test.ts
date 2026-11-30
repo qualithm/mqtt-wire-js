@@ -2198,3 +2198,71 @@ describe("MqttWire hook abort signal", () => {
     expect(onDisconnect).toHaveBeenCalledTimes(1)
   })
 })
+
+describe("MqttWire hooks across reset()", () => {
+  it("sends no stale SUBACK into the next session when an old onSubscribe resolves late", async () => {
+    let release: () => void = () => undefined
+    let calls = 0
+    const { wire, sentPackets } = createWire({
+      onSubscribe: async (packet: SubscribePacket): Promise<SubackPacket> => {
+        calls += 1
+        if (calls === 1) {
+          await new Promise<void>((resolve) => {
+            release = resolve
+          })
+        }
+        return { type: PacketType.SUBACK, packetId: packet.packetId, reasonCodes: [0x00] }
+      }
+    })
+    await connectClient(wire)
+
+    const subscribing = receivePacket(wire, {
+      type: PacketType.SUBSCRIBE,
+      packetId: 9,
+      subscriptions: [
+        {
+          topicFilter: "t",
+          options: { qos: 0, noLocal: false, retainAsPublished: false, retainHandling: 0 }
+        }
+      ]
+    })
+    await Promise.resolve()
+    wire.reset()
+    await connectClient(wire)
+    const before = sentPackets.length
+    release()
+    await subscribing
+
+    expect(sentPackets.length).toBe(before)
+  })
+
+  it("never aborts an acknowledged QoS 1 delivery when the session ends", async () => {
+    let seen: AbortSignal | undefined
+    let release: () => void = () => undefined
+    const { wire } = createWire({
+      onPublish: async (_packet, { signal }) => {
+        seen = signal
+        await new Promise<void>((resolve) => {
+          release = resolve
+        })
+      }
+    })
+    await connectClient(wire)
+
+    const publishing = receivePacket(wire, {
+      type: PacketType.PUBLISH,
+      topic: "t",
+      packetId: 4,
+      payload: new Uint8Array([1]),
+      qos: 1,
+      retain: false,
+      dup: false
+    })
+    await Promise.resolve()
+    await wire.disconnect()
+    release()
+    await publishing
+
+    expect(seen?.aborted).toBe(false)
+  })
+})
