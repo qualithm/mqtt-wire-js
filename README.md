@@ -117,6 +117,31 @@ the client resends it when it reconnects. To refuse one message and keep the ses
 const wire = new MqttWire(hooks, { pubackAfterDelivery: true })
 ```
 
+### Cancel hook work when the session ends
+
+`onConnect`, `onPublish`, `onSubscribe` and `onUnsubscribe` receive a second argument with a
+`signal`. While the wire waits on a hook to answer (a CONNECT, a SUBSCRIBE, an UNSUBSCRIBE, or a QoS
+1 PUBLISH under `pubackAfterDelivery`), the signal aborts when the session ends, however it ends.
+Pass it to the hook's own I/O. Whatever a hook returns or throws after the signal aborts is
+discarded, so no CONNACK or acknowledgement goes out for it. A delivery the wire doesn't wait on
+(QoS 0, or a message already acknowledged) gets a signal that never aborts, since the client won't
+resend it. The next session gets a fresh signal.
+
+```ts
+import { MqttWire, PacketType } from "@qualithm/mqtt-wire"
+
+// lookUpDevice is your own data access; it takes the signal to cancel its request.
+const wire = new MqttWire({
+  onConnect: async (connect, { signal }) => {
+    const device = await lookUpDevice(connect.clientId, { signal })
+    return { type: PacketType.CONNACK, sessionPresent: false, reasonCode: device ? 0x00 : 0x87 }
+  },
+  onSend: (data) => {
+    socket.write(data)
+  }
+})
+```
+
 ### Error Handling
 
 MqttWire uses lifecycle hooks for error reporting. `receive()` does not reject on protocol errors or

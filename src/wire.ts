@@ -30,6 +30,7 @@ import { TopicAliasError, TopicAliasManager } from "./state/topic-alias.js"
 import {
   type ConnectionState,
   DEFAULT_WIRE_OPTIONS,
+  type HookContext,
   type LifecycleHooks,
   type MqttWireOptions,
   type PublishOutcome
@@ -83,6 +84,12 @@ export class StateError extends Error {
     this.state = state
   }
 }
+
+/**
+ * The context for a delivery the wire doesn't wait on (QoS 0, or one already
+ * acknowledged): its signal never aborts, since the client won't send it again.
+ */
+const DELIVERED: HookContext = { signal: new AbortController().signal }
 
 // -----------------------------------------------------------------------------
 // MqttWire (Server-Side)
@@ -163,6 +170,8 @@ export class MqttWire {
   private closing = false
   /** Bumped by `reset()`, so a close still awaiting from an earlier session gives up. */
   private generation = 0
+  /** Aborts the hooks in flight when the session ends; replaced by `reset()`. */
+  private hookAbort = new AbortController()
   private clientKeepAlive = 0
 
   // Client info from CONNECT
@@ -259,6 +268,7 @@ export class MqttWire {
     this.sessionStarted = true
     this.framer.push(data)
     this.lastActivity = Date.now()
+    const { generation } = this
 
     for (
       let frame = this.framer.read();
@@ -280,12 +290,16 @@ export class MqttWire {
       try {
         await this.handlePacket(decodeResult.value.packet)
       } catch (error) {
+        if (generation !== this.generation) {
+          // reset() ended this session while the hook ran; its error is discarded.
+          return
+        }
         // A hook threw. End the session rather than reject: the rest of this
         // chunk belongs to a connection the consumer can no longer trust.
         await this.closeOnHookError(error)
         break
       }
-      if (this.isClosed()) {
+      if (this.isClosed() || generation !== this.generation) {
         // Another call closed the session while this one awaited a hook.
         break
       }
@@ -400,6 +414,7 @@ export class MqttWire {
       return
     }
     this.closing = true
+    this.hookAbort.abort()
     this.stopKeepalive()
     this.state = "disconnecting"
     const { generation } = this
@@ -511,9 +526,10 @@ export class MqttWire {
 
     // Call onConnect hook to get CONNACK
     const { generation } = this
+    const { signal } = this.hookAbort
     let connack: ConnackPacket
     try {
-      connack = await this.hooks.onConnect(packet)
+      connack = await this.hooks.onConnect(packet, { signal })
     } catch (err) {
       // Hook rejected the connection
       const reasonCode = err instanceof ProtocolError ? err.reasonCode : 0x80
@@ -522,7 +538,7 @@ export class MqttWire {
         sessionPresent: false,
         reasonCode
       }
-      if (this.isClosed() || generation !== this.generation) {
+      if (signal.aborted || generation !== this.generation) {
         // The session ended while onConnect ran; the refusal has no one to reach.
         return
       }
@@ -531,7 +547,7 @@ export class MqttWire {
       return
     }
 
-    if (this.isClosed() || generation !== this.generation) {
+    if (signal.aborted || generation !== this.generation) {
       // The session ended while onConnect ran; don't revive it.
       return
     }
@@ -629,19 +645,20 @@ export class MqttWire {
       if (this.options.pubackAfterDelivery) {
         // Deliver, then acknowledge: a hook that throws skips the PUBACK, so
         // the client still holds the message and resends it.
+        const { signal } = this.hookAbort
         const outcome = this.hooks.onPublish
-          ? ((await this.hooks.onPublish(resolvedPacket)) ?? undefined)
+          ? ((await this.hooks.onPublish(resolvedPacket, { signal })) ?? undefined)
           : undefined
         const answer = this.pubackFor(puback, outcome)
         // The hook may have ended the session; nothing follows its DISCONNECT.
-        if (answer !== undefined && this.isConnected) {
+        if (answer !== undefined && !signal.aborted && this.isConnected) {
           await this.sendPacket(answer)
         }
       } else {
         // QoS 1: Send PUBACK, then deliver
         await this.sendPacket(puback)
         if (this.hooks.onPublish) {
-          await this.hooks.onPublish(resolvedPacket)
+          await this.hooks.onPublish(resolvedPacket, DELIVERED)
         }
       }
     } else if (packet.qos === 2 && packet.packetId !== undefined) {
@@ -664,7 +681,7 @@ export class MqttWire {
     } else {
       // QoS 0: Deliver immediately
       if (this.hooks.onPublish) {
-        await this.hooks.onPublish(resolvedPacket)
+        await this.hooks.onPublish(resolvedPacket, DELIVERED)
       }
     }
   }
@@ -715,7 +732,7 @@ export class MqttWire {
           resolvedPacket = { ...flow.packet, topic }
         }
       }
-      await this.hooks.onPublish(resolvedPacket)
+      await this.hooks.onPublish(resolvedPacket, DELIVERED)
     }
   }
 
@@ -745,8 +762,9 @@ export class MqttWire {
     }
 
     // Call hook to get SUBACK
-    const suback = await this.hooks.onSubscribe(packet)
-    if (!this.isConnected) {
+    const { signal } = this.hookAbort
+    const suback = await this.hooks.onSubscribe(packet, { signal })
+    if (signal.aborted || !this.isConnected) {
       return
     }
     await this.sendPacket(suback)
@@ -771,8 +789,9 @@ export class MqttWire {
     }
 
     // Call hook to get UNSUBACK
-    const unsuback = await this.hooks.onUnsubscribe(packet)
-    if (!this.isConnected) {
+    const { signal } = this.hookAbort
+    const unsuback = await this.hooks.onUnsubscribe(packet, { signal })
+    if (signal.aborted || !this.isConnected) {
       return
     }
     await this.sendPacket(unsuback)
@@ -824,6 +843,7 @@ export class MqttWire {
       return
     }
     this.closing = true
+    this.hookAbort.abort()
     const { generation } = this
     const sendDisconnect =
       reasonCode !== undefined && this.state === "connected" && this.protocolVersion === "5.0"
@@ -986,6 +1006,7 @@ export class MqttWire {
   // ---------------------------------------------------------------------------
 
   private cleanup(): void {
+    this.hookAbort.abort()
     this.state = "disconnected"
     this.stopKeepalive()
     this.framer.clear()
@@ -1004,6 +1025,7 @@ export class MqttWire {
       this.reportHookError(error)
     })
     this.generation += 1
+    this.hookAbort = new AbortController()
     this.sessionStarted = false
     this.sessionEnded = false
     this.closing = false
