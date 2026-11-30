@@ -130,6 +130,10 @@ default) for that `onSend`, so a transport that never drains can't hold the sess
 from `onDisconnect` goes to `onError`, and a throw from `onError` is dropped. An error that arrives
 while the session is closing doesn't start a second close.
 
+While a session ends, `connectionState` reads `disconnecting`: the wire sends its DISCONNECT and
+nothing else. `publish()` rejects with a `StateError`, and acknowledgements for hooks still running
+are dropped. The state is `disconnected` by the time `onDisconnect` runs.
+
 `onDisconnect` runs exactly once per session, on every version and however the session ends: a
 client DISCONNECT (passed as the first argument), a refused CONNECT, a protocol error or keepalive
 timeout, a hook that threw (the error as the second argument), or your own `disconnect()` or

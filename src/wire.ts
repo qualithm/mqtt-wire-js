@@ -379,7 +379,8 @@ export class MqttWire {
   /**
    * Disconnect the client.
    *
-   * Sends DISCONNECT packet (MQTT 5.0) and cleans up state. While an error is
+   * Sends DISCONNECT packet (MQTT 5.0), waiting at most `closeTimeoutMs` for
+   * `onSend`, and cleans up state. While an error is
    * already closing the session, it returns at once and leaves the close to
    * finish, so `onDisconnect` may run after it resolves.
    *
@@ -400,7 +401,7 @@ export class MqttWire {
     }
     this.closing = true
     this.stopKeepalive()
-    this.state = "disconnected"
+    this.state = "disconnecting"
     const { generation } = this
 
     // MQTT 5.0: Send DISCONNECT packet
@@ -411,11 +412,7 @@ export class MqttWire {
         properties
       }
 
-      try {
-        await this.sendPacket(packet)
-      } catch {
-        // Ignore send errors during disconnect
-      }
+      await this.sendFinal(packet)
     }
 
     if (generation !== this.generation) {
@@ -525,6 +522,10 @@ export class MqttWire {
         sessionPresent: false,
         reasonCode
       }
+      if (this.isClosed() || generation !== this.generation) {
+        // The session ended while onConnect ran; the refusal has no one to reach.
+        return
+      }
       await this.sendPacket(errorConnack)
       await this.endSession(undefined, err instanceof Error ? err : new Error(String(err)))
       return
@@ -537,6 +538,10 @@ export class MqttWire {
 
     // Send CONNACK
     await this.sendPacket(connack)
+    if (this.isClosed() || generation !== this.generation) {
+      // disconnect() or reset() ended the session while the CONNACK was sent.
+      return
+    }
 
     // Check if connection was accepted
     if (connack.reasonCode >= 0x80) {
@@ -628,7 +633,8 @@ export class MqttWire {
           ? ((await this.hooks.onPublish(resolvedPacket)) ?? undefined)
           : undefined
         const answer = this.pubackFor(puback, outcome)
-        if (answer !== undefined) {
+        // The hook may have ended the session; nothing follows its DISCONNECT.
+        if (answer !== undefined && this.isConnected) {
           await this.sendPacket(answer)
         }
       } else {
@@ -671,6 +677,9 @@ export class MqttWire {
   }
 
   private async handlePubrec(packet: PubrecPacket): Promise<void> {
+    if (!this.isConnected) {
+      return
+    }
     const result = this.qosFlows.handlePubrec(packet, Date.now())
     if (result.success) {
       // Send PUBREL
@@ -683,6 +692,9 @@ export class MqttWire {
   }
 
   private async handlePubrel(packet: PubrelPacket): Promise<void> {
+    if (!this.isConnected) {
+      return
+    }
     const flow = this.qosFlows.handlePubrel(packet)
 
     // Send PUBCOMP
@@ -734,6 +746,9 @@ export class MqttWire {
 
     // Call hook to get SUBACK
     const suback = await this.hooks.onSubscribe(packet)
+    if (!this.isConnected) {
+      return
+    }
     await this.sendPacket(suback)
   }
 
@@ -757,6 +772,9 @@ export class MqttWire {
 
     // Call hook to get UNSUBACK
     const unsuback = await this.hooks.onUnsubscribe(packet)
+    if (!this.isConnected) {
+      return
+    }
     await this.sendPacket(unsuback)
   }
 
@@ -810,7 +828,7 @@ export class MqttWire {
     const sendDisconnect =
       reasonCode !== undefined && this.state === "connected" && this.protocolVersion === "5.0"
     this.stopKeepalive()
-    this.state = "disconnected"
+    this.state = "disconnecting"
 
     if (sendDisconnect) {
       await this.sendFinal({ type: PacketType.DISCONNECT, reasonCode })
@@ -926,7 +944,19 @@ export class MqttWire {
   // Packet Sending
   // ---------------------------------------------------------------------------
 
+  /**
+   * Hand a packet to `onSend`. Only a live session sends freely: before it, the
+   * CONNACK alone may go out, and while it ends, the server's DISCONNECT alone.
+   *
+   * @throws {StateError} when the state allows no such packet
+   */
   private async sendPacket(packet: MqttPacket): Promise<void> {
+    if (!this.maySend(packet)) {
+      throw new StateError(
+        `cannot send packet type ${String(packet.type)} in state ${this.state}`,
+        this.state
+      )
+    }
     const data = encodePacket(packet, this.protocolVersion)
     this.lastActivity = Date.now()
     try {
@@ -935,6 +965,19 @@ export class MqttWire {
       // Remembered so a hook-error close doesn't send through a failed transport.
       this.lastSendError = error
       throw error
+    }
+  }
+
+  private maySend(packet: MqttPacket): boolean {
+    switch (this.state) {
+      case "connected":
+        return true
+      case "awaiting-connect":
+        return packet.type === PacketType.CONNACK
+      case "disconnecting":
+        return packet.type === PacketType.DISCONNECT
+      case "disconnected":
+        return false
     }
   }
 
