@@ -158,9 +158,7 @@ function decodeConnect(
   }
 
   if (protocolName.value !== "MQTT" && protocolName.value !== "MQIsdp") {
-    return err(
-      decodeError("PROTOCOL_ERROR", `invalid protocol name: ${protocolName.value}`, "§3.1.2.1")
-    )
+    return err(decodeError("PROTOCOL_ERROR", "invalid protocol name", "§3.1.2.1"))
   }
 
   // Protocol level
