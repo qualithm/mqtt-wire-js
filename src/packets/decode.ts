@@ -275,6 +275,32 @@ function decodeConnect(
 // -----------------------------------------------------------------------------
 
 /**
+ * The MQTT 5.0 reason code for an MQTT 3.1.1 CONNACK return code (§3.2.2.3), so a decoded
+ * CONNACK always carries a 5.0 code.
+ *
+ * @param returnCode - the 3.1.1 return code on the wire
+ * @returns the 5.0 reason code, or undefined for a reserved return code
+ */
+function connackReasonCode50(returnCode: number): ReasonCode | undefined {
+  switch (returnCode) {
+    case 0x00: // Connection accepted
+      return 0x00
+    case 0x01: // Unacceptable protocol version
+      return 0x84
+    case 0x02: // Identifier rejected
+      return 0x85
+    case 0x03: // Server unavailable
+      return 0x88
+    case 0x04: // Bad user name or password
+      return 0x86
+    case 0x05: // Not authorized
+      return 0x87
+    default:
+      return undefined
+  }
+}
+
+/**
  * Decode a CONNACK packet from binary format.
  *
  * Parses session present flag, reason code, and properties (5.0).
@@ -303,7 +329,22 @@ function decodeConnack(
   if (!reasonCodeResult.ok) {
     return reasonCodeResult
   }
-  const reasonCode = reasonCodeResult.value as ReasonCode
+  let reasonCode: ReasonCode
+  if (version === "5.0") {
+    reasonCode = reasonCodeResult.value as ReasonCode
+  } else {
+    const mapped = connackReasonCode50(reasonCodeResult.value)
+    if (mapped === undefined) {
+      return err(
+        decodeError(
+          "MALFORMED_PACKET",
+          `connack return code 0x${reasonCodeResult.value.toString(16)} is reserved`,
+          "§3.2.2.3"
+        )
+      )
+    }
+    reasonCode = mapped
+  }
 
   // Properties (5.0 only)
   let properties: ConnackPacket["properties"]
