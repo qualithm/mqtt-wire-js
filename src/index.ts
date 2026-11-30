@@ -131,6 +131,7 @@ export type {
   AckResult,
   ConnectionState,
   ConnectionStateChange,
+  HookContext,
   InboundFlow,
   LifecycleHooks,
   MqttWireOptions,
