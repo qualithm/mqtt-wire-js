@@ -282,8 +282,9 @@ export type MqttWireOptions = {
    */
   readonly pubackAfterDelivery?: boolean
   /**
-   * How long, in milliseconds, a session that an error is closing waits for
-   * `onSend` to take its final DISCONNECT before it ends anyway. A transport
+   * How long, in milliseconds, a session that `disconnect()` or an error is
+   * closing waits for `onSend` to take its final DISCONNECT before it ends
+   * anyway. A transport
    * that never drains can't hold the session open.
    */
   readonly closeTimeoutMs?: number

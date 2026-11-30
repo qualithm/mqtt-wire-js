@@ -379,7 +379,8 @@ export class MqttWire {
   /**
    * Disconnect the client.
    *
-   * Sends DISCONNECT packet (MQTT 5.0) and cleans up state. While an error is
+   * Sends DISCONNECT packet (MQTT 5.0), waiting at most `closeTimeoutMs` for
+   * `onSend`, and cleans up state. While an error is
    * already closing the session, it returns at once and leaves the close to
    * finish, so `onDisconnect` may run after it resolves.
    *
@@ -411,11 +412,7 @@ export class MqttWire {
         properties
       }
 
-      try {
-        await this.sendPacket(packet)
-      } catch {
-        // Ignore send errors during disconnect
-      }
+      await this.sendFinal(packet)
     }
 
     if (generation !== this.generation) {
@@ -525,6 +522,10 @@ export class MqttWire {
         sessionPresent: false,
         reasonCode
       }
+      if (this.isClosed() || generation !== this.generation) {
+        // The session ended while onConnect ran; the refusal has no one to reach.
+        return
+      }
       await this.sendPacket(errorConnack)
       await this.endSession(undefined, err instanceof Error ? err : new Error(String(err)))
       return
@@ -537,6 +538,10 @@ export class MqttWire {
 
     // Send CONNACK
     await this.sendPacket(connack)
+    if (this.isClosed() || generation !== this.generation) {
+      // disconnect() or reset() ended the session while the CONNACK was sent.
+      return
+    }
 
     // Check if connection was accepted
     if (connack.reasonCode >= 0x80) {

@@ -132,7 +132,7 @@ while the session is closing doesn't start a second close.
 
 While a session ends, `connectionState` reads `disconnecting`: the wire sends its DISCONNECT and
 nothing else. `publish()` rejects with a `StateError`, and acknowledgements for hooks still running
-are dropped. The state becomes `disconnected` once `onDisconnect` has run.
+are dropped. The state is `disconnected` by the time `onDisconnect` runs.
 
 `onDisconnect` runs exactly once per session, on every version and however the session ends: a
 client DISCONNECT (passed as the first argument), a refused CONNECT, a protocol error or keepalive
