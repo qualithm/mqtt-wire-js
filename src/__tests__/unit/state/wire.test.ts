@@ -15,7 +15,12 @@ import type {
   UnsubscribePacket
 } from "../../../packets/types.js"
 import type { QoSFlowTracker } from "../../../state/qos-flow.js"
-import type { LifecycleHooks, MqttWireOptions, OnPublishHook } from "../../../state/types.js"
+import {
+  DEFAULT_WIRE_OPTIONS,
+  type LifecycleHooks,
+  type MqttWireOptions,
+  type OnPublishHook
+} from "../../../state/types.js"
 import type { QoS, ReasonCode } from "../../../types.js"
 import { ConnectTimeoutError, MqttWire, ProtocolError, StateError } from "../../../wire.js"
 
@@ -3601,5 +3606,236 @@ describe("MqttWire serverKeepAlive", () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+describe("MqttWire decode limits", () => {
+  const LIMITS: MqttWireOptions = {
+    maximumUserProperties: 2,
+    maximumPropertyBytes: 64,
+    maximumSubscriptionsPerPacket: 2
+  }
+
+  function userProperties(count: number): [string, string][] {
+    return Array.from({ length: count }, (_, i) => [String(i), ""])
+  }
+
+  function publishWith(properties: PublishPacket["properties"]): PublishPacket {
+    return {
+      type: PacketType.PUBLISH,
+      topic: "t",
+      packetId: 1,
+      qos: 1,
+      retain: false,
+      dup: false,
+      payload: new Uint8Array(0),
+      properties
+    }
+  }
+
+  function subscribe(count: number): SubscribePacket {
+    return {
+      type: PacketType.SUBSCRIBE,
+      packetId: 1,
+      subscriptions: Array.from({ length: count }, (_, i) => ({
+        topicFilter: `t/${String(i)}`,
+        options: { qos: 0 }
+      }))
+    }
+  }
+
+  function unsubscribe(count: number): UnsubscribePacket {
+    return {
+      type: PacketType.UNSUBSCRIBE,
+      packetId: 1,
+      topicFilters: Array.from({ length: count }, (_, i) => `t/${String(i)}`)
+    }
+  }
+
+  async function connected(
+    version: "3.1.1" | "5.0" = "5.0",
+    options: MqttWireOptions = LIMITS
+  ): Promise<{
+    wire: MqttWire
+    sentPackets: Uint8Array[]
+    onPublish: Mock
+    onSubscribe: Mock
+    onUnsubscribe: Mock
+    onError: Mock
+    onDisconnect: Mock
+    before: number
+  }> {
+    const onPublish = vi.fn()
+    const onSubscribe = vi.fn(
+      (packet: SubscribePacket): SubackPacket => ({
+        type: PacketType.SUBACK,
+        packetId: packet.packetId,
+        reasonCodes: packet.subscriptions.map(() => 0x00)
+      })
+    )
+    const onUnsubscribe = vi.fn(
+      (packet: UnsubscribePacket): UnsubackPacket => ({
+        type: PacketType.UNSUBACK,
+        packetId: packet.packetId,
+        reasonCodes: packet.topicFilters.map(() => 0x00)
+      })
+    )
+    const onError = vi.fn()
+    const onDisconnect = vi.fn()
+    const { wire, sentPackets } = createWire(
+      { onPublish, onSubscribe, onUnsubscribe, onError, onDisconnect },
+      options
+    )
+    await connectClient(wire, { protocolVersion: version })
+    return {
+      wire,
+      sentPackets,
+      onPublish,
+      onSubscribe,
+      onUnsubscribe,
+      onError,
+      onDisconnect,
+      before: sentPackets.length
+    }
+  }
+
+  function expectDisconnect(
+    sentPackets: Uint8Array[],
+    before: number,
+    reasonCode: ReasonCode
+  ): void {
+    expect(sentPackets).toHaveLength(before + 1)
+    const sent = decodePacket(sentPackets[before])
+    expect(sent.ok && sent.value.packet).toMatchObject({
+      type: PacketType.DISCONNECT,
+      reasonCode
+    })
+  }
+
+  it("defaults to unbounded limits", () => {
+    expect(DEFAULT_WIRE_OPTIONS.maximumUserProperties).toBe(Number.POSITIVE_INFINITY)
+    expect(DEFAULT_WIRE_OPTIONS.maximumPropertyBytes).toBe(Number.POSITIVE_INFINITY)
+    expect(DEFAULT_WIRE_OPTIONS.maximumSubscriptionsPerPacket).toBe(Number.POSITIVE_INFINITY)
+  })
+
+  it("accepts many user properties and subscriptions by default", async () => {
+    const { wire, onPublish, onSubscribe } = await connected("5.0", {})
+
+    await receivePacket(wire, publishWith({ userProperties: userProperties(1000) }))
+    await receivePacket(wire, subscribe(1000))
+
+    expect(onPublish).toHaveBeenCalledTimes(1)
+    expect(onSubscribe).toHaveBeenCalledTimes(1)
+    expect(wire.isConnected).toBe(true)
+  })
+
+  it.each([
+    ["maximumUserProperties", -1],
+    ["maximumUserProperties", 1.5],
+    ["maximumPropertyBytes", -1],
+    ["maximumPropertyBytes", Number.NaN],
+    ["maximumSubscriptionsPerPacket", 0]
+  ] as const)("throws a RangeError for %s of %p", (name, value) => {
+    expect(() => createWire({}, { [name]: value })).toThrow(RangeError)
+  })
+
+  it("accepts a PUBLISH at the limits", async () => {
+    const { wire, onPublish, onError } = await connected()
+
+    await receivePacket(wire, publishWith({ userProperties: userProperties(2) }))
+
+    expect(onPublish).toHaveBeenCalledTimes(1)
+    expect(onError).not.toHaveBeenCalled()
+    expect(wire.isConnected).toBe(true)
+  })
+
+  it.each([false, true])(
+    "ends a PUBLISH over maximumUserProperties with DISCONNECT 0x97 (pubackAfterDelivery %p)",
+    async (pubackAfterDelivery) => {
+      const { wire, sentPackets, onPublish, onError, onDisconnect, before } = await connected(
+        "5.0",
+        { ...LIMITS, pubackAfterDelivery }
+      )
+
+      await receivePacket(wire, publishWith({ userProperties: userProperties(3) }))
+
+      expect(onPublish).not.toHaveBeenCalled()
+      expectDisconnect(sentPackets, before, 0x97)
+      const error = onError.mock.calls[0][0] as ProtocolError
+      expect(error).toBeInstanceOf(ProtocolError)
+      expect(error.code).toBe("QUOTA_EXCEEDED")
+      expect(error.reasonCode).toBe(0x97)
+      expect(onDisconnect).toHaveBeenCalledTimes(1)
+      expect(wire.isConnected).toBe(false)
+    }
+  )
+
+  it("ends a PUBLISH over maximumPropertyBytes with DISCONNECT 0x95", async () => {
+    const { wire, sentPackets, onPublish, onError, before } = await connected()
+
+    await receivePacket(wire, publishWith({ contentType: "x".repeat(100) }))
+
+    expect(onPublish).not.toHaveBeenCalled()
+    expectDisconnect(sentPackets, before, 0x95)
+    const error = onError.mock.calls[0][0] as ProtocolError
+    expect(error.code).toBe("PROPERTIES_TOO_LARGE")
+    expect(error.reasonCode).toBe(0x95)
+  })
+
+  it("accepts a SUBSCRIBE and an UNSUBSCRIBE at maximumSubscriptionsPerPacket", async () => {
+    const { wire, onSubscribe, onUnsubscribe } = await connected()
+
+    await receivePacket(wire, subscribe(2))
+    await receivePacket(wire, unsubscribe(2))
+
+    expect(onSubscribe).toHaveBeenCalledTimes(1)
+    expect(onUnsubscribe).toHaveBeenCalledTimes(1)
+    expect(wire.isConnected).toBe(true)
+  })
+
+  it("ends a SUBSCRIBE over maximumSubscriptionsPerPacket with DISCONNECT 0x97", async () => {
+    const { wire, sentPackets, onSubscribe, onError, before } = await connected()
+
+    await receivePacket(wire, subscribe(3))
+
+    expect(onSubscribe).not.toHaveBeenCalled()
+    expectDisconnect(sentPackets, before, 0x97)
+    expect((onError.mock.calls[0][0] as ProtocolError).code).toBe("QUOTA_EXCEEDED")
+  })
+
+  it("ends an UNSUBSCRIBE over maximumSubscriptionsPerPacket with DISCONNECT 0x97", async () => {
+    const { wire, sentPackets, onUnsubscribe, before } = await connected()
+
+    await receivePacket(wire, unsubscribe(3))
+
+    expect(onUnsubscribe).not.toHaveBeenCalled()
+    expectDisconnect(sentPackets, before, 0x97)
+  })
+
+  it("closes a 3.1.1 session over maximumSubscriptionsPerPacket without a DISCONNECT", async () => {
+    const { wire, sentPackets, onSubscribe, onError, onDisconnect, before } =
+      await connected("3.1.1")
+
+    await receivePacket(wire, subscribe(3), "3.1.1")
+
+    expect(onSubscribe).not.toHaveBeenCalled()
+    expect(sentPackets).toHaveLength(before)
+    expect((onError.mock.calls[0][0] as ProtocolError).code).toBe("QUOTA_EXCEEDED")
+    expect(onDisconnect).toHaveBeenCalledTimes(1)
+    expect(wire.isConnected).toBe(false)
+  })
+
+  it("refuses a CONNECT over maximumUserProperties before onConnect", async () => {
+    const onError = vi.fn()
+    const onDisconnect = vi.fn()
+    const { wire, sentPackets, onConnect } = createWire({ onError, onDisconnect }, LIMITS)
+
+    await connectClient(wire, { properties: { userProperties: userProperties(3) } })
+
+    expect(onConnect).not.toHaveBeenCalled()
+    expect(sentPackets).toHaveLength(0)
+    expect((onError.mock.calls[0][0] as ProtocolError).reasonCode).toBe(0x97)
+    expect(onDisconnect).toHaveBeenCalledTimes(1)
+    expect(wire.isConnected).toBe(false)
   })
 })

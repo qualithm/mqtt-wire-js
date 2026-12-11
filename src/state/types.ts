@@ -362,6 +362,34 @@ export type MqttWireOptions = {
    * client's value stands.
    */
   readonly serverKeepAlive?: number
+  /**
+   * The most user properties one property block may carry: a packet's own,
+   * and separately a CONNECT's will properties. Over it, the packet is refused
+   * before the next pair is decoded, so it never reaches a hook: the session
+   * ends with DISCONNECT 0x97 (Quota exceeded) on a connected MQTT 5.0
+   * session, and closes otherwise. A non-negative integer or `Infinity`; the
+   * constructor throws a `RangeError` otherwise. Default `Infinity`
+   * (unbounded).
+   */
+  readonly maximumUserProperties?: number
+  /**
+   * The longest property block, in bytes (its length prefix not counted).
+   * Over it, the packet is refused before any property is decoded, so it never
+   * reaches a hook: the session ends with DISCONNECT 0x95 (Packet too large) on
+   * a connected MQTT 5.0 session, and closes otherwise. A non-negative integer
+   * or `Infinity`; the constructor throws a `RangeError` otherwise. Default
+   * `Infinity` (unbounded).
+   */
+  readonly maximumPropertyBytes?: number
+  /**
+   * The most topic filters one SUBSCRIBE or UNSUBSCRIBE may carry. Over it,
+   * the packet is refused before the next entry is decoded, so it never
+   * reaches `onSubscribe` or `onUnsubscribe`: the session ends with DISCONNECT
+   * 0x97 (Quota exceeded) on a connected MQTT 5.0 session, and closes
+   * otherwise. A positive integer or `Infinity`; the constructor throws a
+   * `RangeError` otherwise. Default `Infinity` (unbounded).
+   */
+  readonly maximumSubscriptionsPerPacket?: number
 }
 
 /**
@@ -377,5 +405,8 @@ export const DEFAULT_WIRE_OPTIONS: Required<Omit<MqttWireOptions, "serverKeepAli
   receiveMaximum: 65535,
   maximumQoS: 2,
   closeTimeoutMs: 5000,
-  connectTimeoutMs: 10_000
+  connectTimeoutMs: 10_000,
+  maximumUserProperties: Number.POSITIVE_INFINITY,
+  maximumPropertyBytes: Number.POSITIVE_INFINITY,
+  maximumSubscriptionsPerPacket: Number.POSITIVE_INFINITY
 }

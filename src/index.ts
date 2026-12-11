@@ -79,6 +79,7 @@ export type {
   ConnectPacket,
   ConnectProperties,
   DecodedPacket,
+  DecodeLimits,
   DisconnectPacket,
   DisconnectProperties,
   MqttPacket,
