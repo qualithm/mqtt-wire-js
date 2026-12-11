@@ -72,6 +72,18 @@ function protocolErrorFromDecode(error: DecodeError): ProtocolError {
 }
 
 /**
+ * The protocol error that ends a session whose CONNECT isn't accepted within
+ * `connectTimeoutMs`. Its reason code is 0x8D (Keep Alive timeout), the same
+ * as a keepalive timeout's; tell the two apart by this class.
+ */
+export class ConnectTimeoutError extends ProtocolError {
+  constructor() {
+    super("connect timeout", 0x8d)
+    this.name = "ConnectTimeoutError"
+  }
+}
+
+/**
  * Error thrown for invalid state transitions.
  */
 export class StateError extends Error {
@@ -90,6 +102,34 @@ export class StateError extends Error {
  * acknowledged): its signal never aborts, since the client won't send it again.
  */
 const DELIVERED: HookContext = { signal: new AbortController().signal }
+
+/** Options with their defaults applied; `serverKeepAlive` has none. */
+type ResolvedWireOptions = Required<Omit<MqttWireOptions, "serverKeepAlive">> &
+  Pick<MqttWireOptions, "serverKeepAlive">
+
+/** Apply the defaults to `options`; an option set to undefined keeps its default. */
+function resolveOptions(options: MqttWireOptions): ResolvedWireOptions {
+  const set = Object.fromEntries(
+    (Object.entries(options) as [string, unknown][]).filter(([, value]) => value !== undefined)
+  ) as MqttWireOptions
+  const resolved = { ...DEFAULT_WIRE_OPTIONS, ...set }
+  const { serverKeepAlive } = resolved
+  if (
+    serverKeepAlive !== undefined &&
+    (!Number.isInteger(serverKeepAlive) || serverKeepAlive < 1 || serverKeepAlive > 65535)
+  ) {
+    throw new RangeError(
+      `serverKeepAlive must be an integer from 1 to 65535, got ${String(serverKeepAlive)}`
+    )
+  }
+  return resolved
+}
+
+/** Let a timer not keep the process alive, where the runtime supports it. */
+function unref(timer: ReturnType<typeof setTimeout>): void {
+  // Deno's timers are numbers, with no unref.
+  ;(timer as unknown as { unref?: () => void }).unref?.()
+}
 
 // -----------------------------------------------------------------------------
 // MqttWire (Server-Side)
@@ -140,7 +180,7 @@ export class MqttWire {
   private protocolVersion: ProtocolVersion = "5.0"
 
   // Options (merged with defaults)
-  private readonly options: Required<MqttWireOptions>
+  private readonly options: ResolvedWireOptions
 
   // Lifecycle hooks
   private readonly hooks: LifecycleHooks
@@ -159,6 +199,17 @@ export class MqttWire {
 
   // Keepalive timer
   private keepAliveTimer: ReturnType<typeof setTimeout> | null = null
+  /** Ends a session whose CONNECT isn't accepted within `connectTimeoutMs`. */
+  private connectTimer: ReturnType<typeof setTimeout> | null = null
+  /** A CONNECT has arrived this session, so a second one is a protocol error. */
+  private connectReceived = false
+  /**
+   * Settles once the CONNECT in flight is accepted or refused, so a packet a
+   * concurrent `receive()` decodes meanwhile waits for it.
+   */
+  private connecting: Promise<void> | null = null
+  /** Settles once the CONNACK handed to `onSend` is sent or its send fails. */
+  private connackSend: Promise<void> | null = null
   private lastActivity = 0
   /** The last error `onSend` threw, so a hook-error close skips sending. */
   private lastSendError: unknown = undefined
@@ -198,17 +249,16 @@ export class MqttWire {
    * Create a new MqttWire instance for a client connection.
    *
    * @param hooks - Lifecycle hooks (onSend and onConnect are required)
-   * @param options - Configuration options
+   * @param options - Configuration options; one set to undefined keeps its default
+   * @throws {RangeError} when `serverKeepAlive` isn't an integer from 1 to 65535
    */
   constructor(hooks: LifecycleHooks, options: MqttWireOptions = {}) {
     this.hooks = hooks
-    this.options = {
-      ...DEFAULT_WIRE_OPTIONS,
-      ...options
-    }
+    this.options = resolveOptions(options)
     this.framer = new StreamFramer(this.options.maximumPacketSize)
     this.serverReceiveMaximum = Math.max(1, Math.min(65535, this.options.receiveMaximum))
     this.qosFlows = new QoSFlowTracker(65535) // Will be reconfigured on CONNECT
+    this.startConnectTimer()
   }
 
   // ---------------------------------------------------------------------------
@@ -277,6 +327,10 @@ export class MqttWire {
   async receive(data: Uint8Array): Promise<void> {
     if (this.sessionEnded || this.closing) {
       return
+    }
+    if (this.connectTimer === null && this.state === "awaiting-connect" && !this.connectReceived) {
+      // A wire reused after reset(): the new connection gets its own deadline.
+      this.startConnectTimer()
     }
     this.sessionStarted = true
     this.framer.push(data)
@@ -454,7 +508,44 @@ export class MqttWire {
   // Packet Handling
   // ---------------------------------------------------------------------------
 
+  /**
+   * Whether a packet other than CONNECT, received before the session is
+   * connected, may be handled. Before any CONNECT it is a protocol error; one
+   * sent after a CONNECT whose `onConnect` is still running waits for it and
+   * is handled only if it was accepted.
+   */
+  private async admitBeforeConnect(packet: MqttPacket): Promise<boolean> {
+    if (this.connecting === null) {
+      // The first packet must be CONNECT [MQTT-3.1.0-1].
+      await this.handleProtocolError(
+        new ProtocolError(`protocol error: packet type ${String(packet.type)} before CONNECT`, 0x82)
+      )
+      return false
+    }
+    // Stop waiting when the session ends, even if onConnect ignores its signal.
+    const { generation } = this
+    const { signal } = this.hookAbort
+    let onAbort: () => void = () => undefined
+    const aborted = new Promise<void>((resolve) => {
+      onAbort = resolve
+      signal.addEventListener("abort", onAbort, { once: true })
+    })
+    try {
+      await Promise.race([this.connecting, aborted])
+    } finally {
+      signal.removeEventListener("abort", onAbort)
+    }
+    return generation === this.generation && this.isConnected
+  }
+
   private async handlePacket(packet: MqttPacket): Promise<void> {
+    if (
+      this.state === "awaiting-connect" &&
+      packet.type !== PacketType.CONNECT &&
+      !(await this.admitBeforeConnect(packet))
+    ) {
+      return
+    }
     switch (packet.type) {
       case PacketType.CONNECT:
         await this.handleConnect(packet)
@@ -513,11 +604,20 @@ export class MqttWire {
   }
 
   private async handleConnect(packet: ConnectPacket): Promise<void> {
-    if (this.state !== "awaiting-connect") {
+    if (this.state !== "awaiting-connect" || this.connectReceived) {
       await this.handleProtocolError(new ProtocolError("protocol error: unexpected CONNECT", 0x82))
       return
     }
+    this.connectReceived = true
+    const accepting = this.acceptConnect(packet)
+    this.connecting = accepting.then(
+      () => undefined,
+      () => undefined
+    )
+    await accepting
+  }
 
+  private async acceptConnect(packet: ConnectPacket): Promise<void> {
     // Store protocol version from client
     this.protocolVersion = packet.protocolVersion
 
@@ -555,7 +655,7 @@ export class MqttWire {
         // The session ended while onConnect ran; the refusal has no one to reach.
         return
       }
-      await this.sendPacket(errorConnack)
+      await this.sendConnack(errorConnack)
       await this.endSession(undefined, err instanceof Error ? err : new Error(String(err)))
       return
     }
@@ -565,8 +665,10 @@ export class MqttWire {
       return
     }
 
+    connack = this.applyServerKeepAlive(connack, packet.keepAlive)
+
     // Send CONNACK
-    await this.sendPacket(connack)
+    await this.sendConnack(connack)
     if (this.isClosed() || generation !== this.generation) {
       // disconnect() or reset() ended the session while the CONNACK was sent.
       return
@@ -585,6 +687,7 @@ export class MqttWire {
     }
 
     // Connection successful
+    this.stopConnectTimer()
     this.state = "connected"
     this._clientId = connack.properties?.assignedClientIdentifier ?? packet.clientId
 
@@ -600,6 +703,40 @@ export class MqttWire {
 
     // Start keepalive timer
     this.startKeepalive()
+  }
+
+  /** Send a CONNACK, noting the send so a connect timeout can wait for it. */
+  private async sendConnack(connack: ConnackPacket): Promise<void> {
+    const sending = this.sendPacket(connack)
+    this.connackSend = sending.then(
+      () => undefined,
+      () => undefined
+    )
+    await sending
+  }
+
+  /**
+   * Set the keepalive this session enforces and return the CONNACK that tells
+   * the client. A Server Keep Alive from `onConnect` stands; otherwise
+   * `serverKeepAlive` replaces a requested 0 or anything above it, and an
+   * accepting 5.0 CONNACK carries it.
+   */
+  private applyServerKeepAlive(connack: ConnackPacket, requested: number): ConnackPacket {
+    const fromHook = connack.properties?.serverKeepAlive
+    if (fromHook !== undefined && this.protocolVersion === "5.0") {
+      this.clientKeepAlive = fromHook
+      return connack
+    }
+    const ceiling = this.options.serverKeepAlive
+    if (ceiling === undefined || (requested !== 0 && requested <= ceiling)) {
+      this.clientKeepAlive = requested
+      return connack
+    }
+    this.clientKeepAlive = ceiling
+    if (this.protocolVersion !== "5.0" || connack.reasonCode !== 0x00) {
+      return connack
+    }
+    return { ...connack, properties: { ...connack.properties, serverKeepAlive: ceiling } }
   }
 
   /**
@@ -1002,14 +1139,21 @@ export class MqttWire {
 
   /** Send the session's last packet, giving up after `closeTimeoutMs`; errors are dropped. */
   private async sendFinal(packet: DisconnectPacket): Promise<void> {
+    try {
+      await this.withinCloseTimeout(this.sendPacket(packet))
+    } catch {
+      // The transport is going away; the close still happens.
+    }
+  }
+
+  /** Wait for `work`, but no longer than `closeTimeoutMs`. */
+  private async withinCloseTimeout(work: Promise<void>): Promise<void> {
     let timer: ReturnType<typeof setTimeout> | undefined
     const timedOut = new Promise<void>((resolve) => {
       timer = setTimeout(resolve, this.options.closeTimeoutMs)
     })
     try {
-      await Promise.race([this.sendPacket(packet), timedOut])
-    } catch {
-      // The transport is going away; the close still happens.
+      await Promise.race([work, timedOut])
     } finally {
       clearTimeout(timer)
     }
@@ -1084,6 +1228,49 @@ export class MqttWire {
       },
       Math.floor(intervalMs / 2)
     )
+    unref(this.keepAliveTimer)
+  }
+
+  /**
+   * Arm the CONNECT deadline. It ends the session like a protocol error, so a
+   * close already under way, or one that starts later, happens once.
+   */
+  private startConnectTimer(): void {
+    const ms = this.options.connectTimeoutMs
+    if (!Number.isFinite(ms) || ms <= 0) {
+      return
+    }
+    this.connectTimer = setTimeout(() => {
+      void this.expireConnect()
+    }, ms)
+    unref(this.connectTimer)
+  }
+
+  /**
+   * End a session whose CONNECT wasn't accepted in time. A CONNACK already
+   * handed to `onSend` gets up to `closeTimeoutMs` to go out first, so
+   * `onDisconnect` still follows the last bytes sent; if it was accepting, the
+   * session stands.
+   */
+  private async expireConnect(): Promise<void> {
+    this.connectTimer = null
+    // A peer that sent nothing still holds a connection to end.
+    this.sessionStarted = true
+    if (this.connackSend !== null) {
+      const { generation } = this
+      await this.withinCloseTimeout(this.connackSend)
+      if (generation !== this.generation || this.state !== "awaiting-connect") {
+        return
+      }
+    }
+    await this.handleProtocolError(new ConnectTimeoutError())
+  }
+
+  private stopConnectTimer(): void {
+    if (this.connectTimer !== null) {
+      clearTimeout(this.connectTimer)
+      this.connectTimer = null
+    }
   }
 
   private stopKeepalive(): void {
@@ -1142,6 +1329,7 @@ export class MqttWire {
     this.hookAbort.abort()
     this.state = "disconnected"
     this.stopKeepalive()
+    this.stopConnectTimer()
     this.framer.clear()
     this.topicAliases?.clear()
   }
@@ -1149,7 +1337,8 @@ export class MqttWire {
   /**
    * Force cleanup of all state, ready for a new connection. Ends a live
    * session first, so `onDisconnect` runs once for it; a session that has
-   * already ended doesn't fire it again.
+   * already ended doesn't fire it again. Clears the CONNECT deadline; the next
+   * bytes `receive()` gets start a new one.
    */
   reset(): void {
     // endSession calls the hook synchronously, before its first await, so the
@@ -1170,6 +1359,9 @@ export class MqttWire {
     this.clientMaximumPacketSize = 268435455
     this.clientTopicAliasMaximum = 0
     this.clientKeepAlive = 0
+    this.connectReceived = false
+    this.connecting = null
+    this.connackSend = null
     this._clientId = null
     this.state = "awaiting-connect"
   }

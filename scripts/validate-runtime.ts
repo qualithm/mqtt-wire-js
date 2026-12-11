@@ -50,6 +50,7 @@ import {
   // State machine
   MqttWire,
   ProtocolError,
+  ConnectTimeoutError,
   StateError,
   PacketIdAllocator,
   QoSFlowTracker,
@@ -90,6 +91,7 @@ const checks = [
   // State machine
   ["MqttWire", typeof MqttWire === "function"],
   ["ProtocolError", typeof ProtocolError === "function"],
+  ["ConnectTimeoutError", typeof ConnectTimeoutError === "function"],
   ["StateError", typeof StateError === "function"],
   ["PacketIdAllocator", typeof PacketIdAllocator === "function"],
   ["QoSFlowTracker", typeof QoSFlowTracker === "function"],
