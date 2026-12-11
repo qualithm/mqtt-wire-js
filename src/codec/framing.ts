@@ -54,6 +54,11 @@ export type PacketFrame = {
   totalSize: number
 }
 
+/** Shared result for "more data needed", so polling a partial packet allocates nothing. */
+const INCOMPLETE: Extract<FrameResult, { status: "incomplete" }> = Object.freeze({
+  status: "incomplete"
+})
+
 // -----------------------------------------------------------------------------
 // Frame Parsing
 // -----------------------------------------------------------------------------
@@ -82,7 +87,7 @@ export function readPacketFrame(
 
   // Check if we have the complete packet
   if (offset + totalSize > buffer.length) {
-    return { status: "incomplete" }
+    return INCOMPLETE
   }
 
   // Extract the complete packet data
@@ -111,12 +116,12 @@ function readFrameHeader(
 ): FrameHeaderResult {
   // Need at least 2 bytes (fixed header byte + at least 1 remaining length byte)
   if (offset >= buffer.length) {
-    return { status: "incomplete" }
+    return INCOMPLETE
   }
 
   // Check if we have a complete variable byte integer for remaining length
   if (!hasCompleteVariableByteInteger(buffer, offset + 1)) {
-    return { status: "incomplete" }
+    return INCOMPLETE
   }
 
   // Parse fixed header byte
@@ -314,7 +319,7 @@ export class StreamFramer {
   read(): FrameResult {
     const buffered = this.end - this.start
     if (buffered === 0 || buffered < this.needed) {
-      return { status: "incomplete" }
+      return INCOMPLETE
     }
 
     if (this.needed === 0) {
@@ -329,7 +334,7 @@ export class StreamFramer {
       }
       this.needed = header.totalSize
       if (buffered < this.needed) {
-        return { status: "incomplete" }
+        return INCOMPLETE
       }
     }
 
@@ -340,12 +345,20 @@ export class StreamFramer {
     this.start += bytesConsumed
     this.needed = 0
 
-    if (this.start === this.end) {
+    const live = this.end - this.start
+    if (live === 0) {
       this.start = 0
       this.end = 0
       if (this.buffer.length > RETAIN_CAPACITY) {
         this.buffer = EMPTY
       }
+    } else if (this.buffer.length > RETAIN_CAPACITY && live * 4 <= this.buffer.length) {
+      // Shrink once a large packet is gone, so it doesn't pin its buffer.
+      const shrunk = new Uint8Array(Math.max(MIN_CAPACITY, live * 2))
+      shrunk.set(this.buffer.subarray(this.start, this.end))
+      this.buffer = shrunk
+      this.start = 0
+      this.end = live
     }
 
     return {

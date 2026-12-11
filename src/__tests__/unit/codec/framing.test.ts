@@ -4,7 +4,12 @@
 
 import { describe, expect, it, vi } from "vitest"
 
-import { parsePacketFrame, readPacketFrame, StreamFramer } from "../../../codec/framing.js"
+import {
+  type FrameResult,
+  parsePacketFrame,
+  readPacketFrame,
+  StreamFramer
+} from "../../../codec/framing.js"
 
 describe("readPacketFrame", () => {
   describe("complete packets", () => {
@@ -517,7 +522,9 @@ function countCopies(fn: () => void): { bytes: number; calls: number } {
         subarray.mock.calls.length
     }
   } finally {
-    vi.restoreAllMocks()
+    for (const spy of [set, slice, copyWithin, subarray]) {
+      spy.mockRestore()
+    }
   }
 }
 
@@ -553,12 +560,16 @@ describe("StreamFramer reassembly cost", () => {
     expect(framer.read().status).toBe("incomplete")
 
     const chunks = bytewise(packet.subarray(10, 110))
+    const results = new Set<FrameResult>()
     const counts = countCopies(() => {
       for (const chunk of chunks) {
         framer.push(chunk)
-        expect(framer.read().status).toBe("incomplete")
+        results.add(framer.read())
       }
     })
+
+    // Every incomplete read returns the same object: none is allocated.
+    expect([...results]).toEqual([{ status: "incomplete" }])
 
     // Only each push's own 1-byte copy in: no merge, re-slice or view per read.
     expect(counts).toEqual({ bytes: 100, calls: 100 })
@@ -661,5 +672,18 @@ describe("StreamFramer oversize packets", () => {
   it("accepts a packet of exactly the maximum size trickled 1 byte at a time", () => {
     const packet = publishFrame(1024)
     expect(frameAll(new StreamFramer(1024), bytewise(packet))).toEqual([packet])
+  })
+
+  it("keeps the unread tail when a large buffer shrinks after its packet", () => {
+    const large = publishFrame(100 * 1024)
+    const framer = new StreamFramer()
+    const first = frameAll(framer, [new Uint8Array([...large, 0x30, 0x03, 0x00])])
+    expect(first).toEqual([large])
+    expect(framer.bufferedLength).toBe(3)
+
+    expect(frameAll(framer, [new Uint8Array([0x01, 0x61, 0xc0, 0x00])])).toEqual([
+      new Uint8Array([0x30, 0x03, 0x00, 0x01, 0x61]),
+      new Uint8Array([0xc0, 0x00])
+    ])
   })
 })
