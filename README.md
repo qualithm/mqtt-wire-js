@@ -147,6 +147,32 @@ const wire = new MqttWire(
 )
 ```
 
+### Bound decode memory
+
+`maximumPacketSize` caps a packet's bytes, but inside one packet a decoded element can cost far more
+memory than its wire bytes. Three options bound what the wire decodes from a single packet:
+
+- `maximumUserProperties`: user properties in one property block (a packet's own, and separately a
+  CONNECT's will properties).
+- `maximumPropertyBytes`: bytes in one property block, not counting its length prefix.
+- `maximumSubscriptionsPerPacket`: topic filters in one SUBSCRIBE or UNSUBSCRIBE.
+
+All three are unbounded by default. A packet over one is refused before the decoder allocates past
+the limit, so it never reaches a hook. On a connected MQTT 5.0 session the wire sends DISCONNECT
+0x95 (Packet too large) for `maximumPropertyBytes`, a byte limit, and 0x97 (Quota exceeded) for the
+two count limits, whose packets fit the size limit but ask for more than the server allows. A
+CONNECT or an MQTT 3.1.1 session is closed without one. Either way `onError` gets a `ProtocolError`
+with code `PROPERTIES_TOO_LARGE` or `QUOTA_EXCEEDED`, then `onDisconnect` runs. `decodePacket` and
+`decodeProperties` take the same bounds as a `DecodeLimits` argument.
+
+```ts
+const wire = new MqttWire(hooks, {
+  maximumUserProperties: 8,
+  maximumPropertyBytes: 4096,
+  maximumSubscriptionsPerPacket: 8
+})
+```
+
 ### Bound idle connections
 
 A connection must get its CONNECT accepted within `connectTimeoutMs` (10000 ms by default). The
@@ -245,7 +271,9 @@ const wire = new MqttWire({
   onError: (error) => {
     // A ProtocolError carries an MQTT reason code. Errors from decoding inbound
     // bytes also carry a stable code: an oversized frame has code
-    // "PACKET_TOO_LARGE" and reason 0x95; other malformed input has 0x81.
+    // "PACKET_TOO_LARGE" and reason 0x95, a packet over a decode limit has
+    // "PROPERTIES_TOO_LARGE" (0x95) or "QUOTA_EXCEEDED" (0x97), and other
+    // malformed input has 0x81.
     if (error instanceof ProtocolError) {
       console.error(`protocol error: ${error.message}`, {
         reasonCode: error.reasonCode,
