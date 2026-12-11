@@ -10,7 +10,7 @@
 
 import { StreamFramer } from "./codec/framing.js"
 import { PacketType } from "./constants.js"
-import { decodePacket, encodePacket } from "./packets/index.js"
+import { type DecodeLimits, decodePacket, encodePacket } from "./packets/index.js"
 import type {
   ConnackPacket,
   ConnectPacket,
@@ -60,15 +60,33 @@ export class ProtocolError extends Error {
   }
 }
 
+/** Decode error codes that end the session with a reason other than 0x81. */
+const DECODE_REASON_CODES: Partial<Record<DecodeErrorCode, ReasonCode>> = {
+  PACKET_TOO_LARGE: 0x95,
+  PROPERTIES_TOO_LARGE: 0x95,
+  QUOTA_EXCEEDED: 0x97
+}
+
 /**
  * Build a ProtocolError from a decode error, keeping its code.
  *
- * Oversized packets map to 0x95 (Packet too large, §3.1.2.11.4 / §4.13);
- * every other decode failure maps to 0x81 (Malformed packet).
+ * A packet or property block over a byte limit maps to 0x95 (Packet too
+ * large, §3.1.2.11.4 / §4.13); one over a count limit (user properties,
+ * subscription entries) maps to 0x97 (Quota exceeded), since its size is
+ * within bounds but it asks for more of a resource than the server grants.
+ * Every other decode failure maps to 0x81 (Malformed packet).
  */
 function protocolErrorFromDecode(error: DecodeError): ProtocolError {
-  const reasonCode: ReasonCode = error.code === "PACKET_TOO_LARGE" ? 0x95 : 0x81
-  return new ProtocolError(error.message, reasonCode, error.code)
+  return new ProtocolError(error.message, DECODE_REASON_CODES[error.code] ?? 0x81, error.code)
+}
+
+/** Throw a `RangeError` unless `value` is an integer of at least `min`, or `Infinity`. */
+function checkLimit(name: string, value: number, min: number): void {
+  if (value !== Number.POSITIVE_INFINITY && (!Number.isInteger(value) || value < min)) {
+    throw new RangeError(
+      `${name} must be an integer of at least ${String(min)} or Infinity, got ${String(value)}`
+    )
+  }
 }
 
 /**
@@ -122,6 +140,9 @@ function resolveOptions(options: MqttWireOptions): ResolvedWireOptions {
       `serverKeepAlive must be an integer from 1 to 65535, got ${String(serverKeepAlive)}`
     )
   }
+  checkLimit("maximumUserProperties", resolved.maximumUserProperties, 0)
+  checkLimit("maximumPropertyBytes", resolved.maximumPropertyBytes, 0)
+  checkLimit("maximumSubscriptionsPerPacket", resolved.maximumSubscriptionsPerPacket, 1)
   return resolved
 }
 
@@ -236,6 +257,8 @@ export class MqttWire {
   private readonly qos2Deliveries = new Map<number, Promise<boolean>>()
   /** The server's Receive Maximum for inbound publishes. */
   private readonly serverReceiveMaximum: number
+  /** Per-packet decode bounds from the options. */
+  private readonly decodeLimits: DecodeLimits
 
   // Client info from CONNECT
   private _clientId: string | null = null
@@ -250,13 +273,20 @@ export class MqttWire {
    *
    * @param hooks - Lifecycle hooks (onSend and onConnect are required)
    * @param options - Configuration options; one set to undefined keeps its default
-   * @throws {RangeError} when `serverKeepAlive` isn't an integer from 1 to 65535
+   * @throws {RangeError} when `serverKeepAlive` isn't an integer from 1 to 65535, or a
+   *   `maximumUserProperties`, `maximumPropertyBytes` or `maximumSubscriptionsPerPacket` is
+   *   out of range
    */
   constructor(hooks: LifecycleHooks, options: MqttWireOptions = {}) {
     this.hooks = hooks
     this.options = resolveOptions(options)
     this.framer = new StreamFramer(this.options.maximumPacketSize)
     this.serverReceiveMaximum = Math.max(1, Math.min(65535, this.options.receiveMaximum))
+    this.decodeLimits = {
+      maximumUserProperties: this.options.maximumUserProperties,
+      maximumPropertyBytes: this.options.maximumPropertyBytes,
+      maximumSubscriptionsPerPacket: this.options.maximumSubscriptionsPerPacket
+    }
     this.qosFlows = new QoSFlowTracker(65535) // Will be reconfigured on CONNECT
     this.startConnectTimer()
   }
@@ -348,7 +378,12 @@ export class MqttWire {
       }
 
       // Decode the packet
-      const decodeResult = decodePacket(frame.packetData, this.protocolVersion)
+      const decodeResult = decodePacket(
+        frame.packetData,
+        this.protocolVersion,
+        0,
+        this.decodeLimits
+      )
       if (!decodeResult.ok) {
         await this.handleProtocolError(protocolErrorFromDecode(decodeResult.error))
         break

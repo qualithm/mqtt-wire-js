@@ -18,6 +18,7 @@ import {
   type ReasonCode
 } from "../types.js"
 import {
+  type DecodeLimits,
   decodeProperties,
   parseAuthProperties,
   parseConnackProperties,
@@ -106,12 +107,13 @@ function decodeWillMessage(
   reader: BinaryReader,
   protocolVersion: ProtocolVersion,
   qos: QoS,
-  retain: boolean
+  retain: boolean,
+  limits: DecodeLimits
 ): DecodeResult<WillMessage> {
   // Will properties (5.0 only)
   let willProperties: WillMessage["properties"]
   if (protocolVersion === "5.0") {
-    const willPropsResult = decodeProperties(reader)
+    const willPropsResult = decodeProperties(reader, limits)
     if (!willPropsResult.ok) {
       return willPropsResult
     }
@@ -149,7 +151,8 @@ function decodeWillMessage(
  */
 function decodeConnect(
   reader: BinaryReader,
-  _remainingLength: number
+  _remainingLength: number,
+  limits: DecodeLimits
 ): DecodeResult<ConnectPacket> {
   // Protocol name
   const protocolName = reader.readMqttString()
@@ -210,7 +213,7 @@ function decodeConnect(
   // Properties (5.0 only)
   let properties: ConnectPacket["properties"]
   if (protocolVersion === "5.0") {
-    const propsResult = decodeProperties(reader)
+    const propsResult = decodeProperties(reader, limits)
     if (!propsResult.ok) {
       return propsResult
     }
@@ -228,7 +231,7 @@ function decodeConnect(
   // Will message
   let will: WillMessage | undefined
   if (willFlag) {
-    const willResult = decodeWillMessage(reader, protocolVersion, willQoS, willRetain)
+    const willResult = decodeWillMessage(reader, protocolVersion, willQoS, willRetain, limits)
     if (!willResult.ok) {
       return willResult
     }
@@ -310,7 +313,8 @@ function connackReasonCode50(returnCode: number): ReasonCode | undefined {
 function decodeConnack(
   reader: BinaryReader,
   _remainingLength: number,
-  version: ProtocolVersion
+  version: ProtocolVersion,
+  limits: DecodeLimits
 ): DecodeResult<ConnackPacket> {
   // Connect acknowledge flags
   const ackFlags = reader.readUint8()
@@ -349,7 +353,7 @@ function decodeConnack(
   // Properties (5.0 only)
   let properties: ConnackPacket["properties"]
   if (version === "5.0" && reader.remaining > 0) {
-    const propsResult = decodeProperties(reader)
+    const propsResult = decodeProperties(reader, limits)
     if (!propsResult.ok) {
       return propsResult
     }
@@ -385,7 +389,8 @@ function decodePublish(
   reader: BinaryReader,
   flags: number,
   remainingLength: number,
-  version: ProtocolVersion
+  version: ProtocolVersion,
+  limits: DecodeLimits
 ): DecodeResult<PublishPacket> {
   const startOffset = reader.offset
 
@@ -418,7 +423,7 @@ function decodePublish(
   // Properties (5.0 only)
   let properties: PublishPacket["properties"]
   if (version === "5.0") {
-    const propsResult = decodeProperties(reader)
+    const propsResult = decodeProperties(reader, limits)
     if (!propsResult.ok) {
       return propsResult
     }
@@ -470,7 +475,8 @@ function decodePublish(
 function decodePuback(
   reader: BinaryReader,
   remainingLength: number,
-  version: ProtocolVersion
+  version: ProtocolVersion,
+  limits: DecodeLimits
 ): DecodeResult<PubackPacket> {
   const packetIdResult = reader.readUint16()
   if (!packetIdResult.ok) {
@@ -489,7 +495,7 @@ function decodePuback(
     reasonCode = reasonCodeResult.value as ReasonCode
 
     if (remainingLength > 3) {
-      const propsResult = decodeProperties(reader)
+      const propsResult = decodeProperties(reader, limits)
       if (!propsResult.ok) {
         return propsResult
       }
@@ -515,7 +521,8 @@ function decodePuback(
 function decodePubrec(
   reader: BinaryReader,
   remainingLength: number,
-  version: ProtocolVersion
+  version: ProtocolVersion,
+  limits: DecodeLimits
 ): DecodeResult<PubrecPacket> {
   const packetIdResult = reader.readUint16()
   if (!packetIdResult.ok) {
@@ -533,7 +540,7 @@ function decodePubrec(
     reasonCode = reasonCodeResult.value as ReasonCode
 
     if (remainingLength > 3) {
-      const propsResult = decodeProperties(reader)
+      const propsResult = decodeProperties(reader, limits)
       if (!propsResult.ok) {
         return propsResult
       }
@@ -559,7 +566,8 @@ function decodePubrec(
 function decodePubrel(
   reader: BinaryReader,
   remainingLength: number,
-  version: ProtocolVersion
+  version: ProtocolVersion,
+  limits: DecodeLimits
 ): DecodeResult<PubrelPacket> {
   const packetIdResult = reader.readUint16()
   if (!packetIdResult.ok) {
@@ -577,7 +585,7 @@ function decodePubrel(
     reasonCode = reasonCodeResult.value as ReasonCode
 
     if (remainingLength > 3) {
-      const propsResult = decodeProperties(reader)
+      const propsResult = decodeProperties(reader, limits)
       if (!propsResult.ok) {
         return propsResult
       }
@@ -603,7 +611,8 @@ function decodePubrel(
 function decodePubcomp(
   reader: BinaryReader,
   remainingLength: number,
-  version: ProtocolVersion
+  version: ProtocolVersion,
+  limits: DecodeLimits
 ): DecodeResult<PubcompPacket> {
   const packetIdResult = reader.readUint16()
   if (!packetIdResult.ok) {
@@ -621,7 +630,7 @@ function decodePubcomp(
     reasonCode = reasonCodeResult.value as ReasonCode
 
     if (remainingLength > 3) {
-      const propsResult = decodeProperties(reader)
+      const propsResult = decodeProperties(reader, limits)
       if (!propsResult.ok) {
         return propsResult
       }
@@ -654,7 +663,8 @@ function decodePubcomp(
 function decodeSubscribe(
   reader: BinaryReader,
   remainingLength: number,
-  version: ProtocolVersion
+  version: ProtocolVersion,
+  limits: DecodeLimits
 ): DecodeResult<SubscribePacket> {
   const startOffset = reader.offset
 
@@ -666,7 +676,7 @@ function decodeSubscribe(
   // Properties (5.0 only)
   let properties: SubscribePacket["properties"]
   if (version === "5.0") {
-    const propsResult = decodeProperties(reader)
+    const propsResult = decodeProperties(reader, limits)
     if (!propsResult.ok) {
       return propsResult
     }
@@ -679,7 +689,22 @@ function decodeSubscribe(
   const subscriptions: Subscription[] = []
   const endOffset = startOffset + remainingLength
 
+  const { maximumSubscriptionsPerPacket } = limits
   while (reader.offset < endOffset) {
+    if (
+      maximumSubscriptionsPerPacket !== undefined &&
+      subscriptions.length >= maximumSubscriptionsPerPacket
+    ) {
+      return err(
+        decodeError(
+          "QUOTA_EXCEEDED",
+          `subscriptions exceed maximum ${String(maximumSubscriptionsPerPacket)}`,
+          "§3.8.3",
+          reader.offset
+        )
+      )
+    }
+
     const topicFilter = reader.readMqttString()
     if (!topicFilter.ok) {
       return topicFilter
@@ -739,7 +764,8 @@ function decodeSubscribe(
 function decodeSuback(
   reader: BinaryReader,
   remainingLength: number,
-  version: ProtocolVersion
+  version: ProtocolVersion,
+  limits: DecodeLimits
 ): DecodeResult<SubackPacket> {
   const startOffset = reader.offset
 
@@ -751,7 +777,7 @@ function decodeSuback(
   // Properties (5.0 only)
   let properties: SubackPacket["properties"]
   if (version === "5.0") {
-    const propsResult = decodeProperties(reader)
+    const propsResult = decodeProperties(reader, limits)
     if (!propsResult.ok) {
       return propsResult
     }
@@ -794,7 +820,8 @@ function decodeSuback(
 function decodeUnsubscribe(
   reader: BinaryReader,
   remainingLength: number,
-  version: ProtocolVersion
+  version: ProtocolVersion,
+  limits: DecodeLimits
 ): DecodeResult<UnsubscribePacket> {
   const startOffset = reader.offset
 
@@ -806,7 +833,7 @@ function decodeUnsubscribe(
   // Properties (5.0 only)
   let properties: UnsubscribePacket["properties"]
   if (version === "5.0") {
-    const propsResult = decodeProperties(reader)
+    const propsResult = decodeProperties(reader, limits)
     if (!propsResult.ok) {
       return propsResult
     }
@@ -819,7 +846,22 @@ function decodeUnsubscribe(
   const topicFilters: string[] = []
   const endOffset = startOffset + remainingLength
 
+  const { maximumSubscriptionsPerPacket } = limits
   while (reader.offset < endOffset) {
+    if (
+      maximumSubscriptionsPerPacket !== undefined &&
+      topicFilters.length >= maximumSubscriptionsPerPacket
+    ) {
+      return err(
+        decodeError(
+          "QUOTA_EXCEEDED",
+          `topic filters exceed maximum ${String(maximumSubscriptionsPerPacket)}`,
+          "§3.10.3",
+          reader.offset
+        )
+      )
+    }
+
     const filter = reader.readMqttString()
     if (!filter.ok) {
       return filter
@@ -855,7 +897,8 @@ function decodeUnsubscribe(
 function decodeUnsuback(
   reader: BinaryReader,
   remainingLength: number,
-  version: ProtocolVersion
+  version: ProtocolVersion,
+  limits: DecodeLimits
 ): DecodeResult<UnsubackPacket> {
   const startOffset = reader.offset
 
@@ -869,7 +912,7 @@ function decodeUnsuback(
   let reasonCodes: ReasonCode[] | undefined
 
   if (version === "5.0") {
-    const propsResult = decodeProperties(reader)
+    const propsResult = decodeProperties(reader, limits)
     if (!propsResult.ok) {
       return propsResult
     }
@@ -931,7 +974,8 @@ function decodePingresp(): DecodeResult<PingrespPacket> {
 function decodeDisconnect(
   reader: BinaryReader,
   remainingLength: number,
-  version: ProtocolVersion
+  version: ProtocolVersion,
+  limits: DecodeLimits
 ): DecodeResult<DisconnectPacket> {
   // 3.1.1: no variable header or payload
   if (version === "3.1.1" || remainingLength === 0) {
@@ -950,7 +994,7 @@ function decodeDisconnect(
     reasonCode = reasonCodeResult.value as ReasonCode
 
     if (remainingLength > 1) {
-      const propsResult = decodeProperties(reader)
+      const propsResult = decodeProperties(reader, limits)
       if (!propsResult.ok) {
         return propsResult
       }
@@ -978,7 +1022,11 @@ function decodeDisconnect(
  *
  * @see MQTT 5.0 §3.15
  */
-function decodeAuth(reader: BinaryReader, remainingLength: number): DecodeResult<AuthPacket> {
+function decodeAuth(
+  reader: BinaryReader,
+  remainingLength: number,
+  limits: DecodeLimits
+): DecodeResult<AuthPacket> {
   let reasonCode: ReasonCode = 0x00
   let properties: AuthPacket["properties"]
 
@@ -990,7 +1038,7 @@ function decodeAuth(reader: BinaryReader, remainingLength: number): DecodeResult
     reasonCode = reasonCodeResult.value as ReasonCode
 
     if (remainingLength > 1) {
-      const propsResult = decodeProperties(reader)
+      const propsResult = decodeProperties(reader, limits)
       if (!propsResult.ok) {
         return propsResult
       }
@@ -1059,6 +1107,7 @@ type DecoderContext = {
   flags: number
   remainingLength: number
   version: ProtocolVersion
+  limits: DecodeLimits
 }
 
 /** Standard decoder function signature. */
@@ -1066,27 +1115,36 @@ type PacketDecoder = (ctx: DecoderContext) => DecodeResult<MqttPacket>
 
 /** Decoder lookup table. */
 const PACKET_DECODERS: Readonly<Partial<Record<number, PacketDecoder>>> = {
-  [PacketType.CONNECT]: (ctx) => decodeConnect(ctx.reader, ctx.remainingLength),
-  [PacketType.CONNACK]: (ctx) => decodeConnack(ctx.reader, ctx.remainingLength, ctx.version),
+  [PacketType.CONNECT]: (ctx) => decodeConnect(ctx.reader, ctx.remainingLength, ctx.limits),
+  [PacketType.CONNACK]: (ctx) =>
+    decodeConnack(ctx.reader, ctx.remainingLength, ctx.version, ctx.limits),
   [PacketType.PUBLISH]: (ctx) =>
-    decodePublish(ctx.reader, ctx.flags, ctx.remainingLength, ctx.version),
-  [PacketType.PUBACK]: (ctx) => decodePuback(ctx.reader, ctx.remainingLength, ctx.version),
-  [PacketType.PUBREC]: (ctx) => decodePubrec(ctx.reader, ctx.remainingLength, ctx.version),
-  [PacketType.PUBREL]: (ctx) => decodePubrel(ctx.reader, ctx.remainingLength, ctx.version),
-  [PacketType.PUBCOMP]: (ctx) => decodePubcomp(ctx.reader, ctx.remainingLength, ctx.version),
-  [PacketType.SUBSCRIBE]: (ctx) => decodeSubscribe(ctx.reader, ctx.remainingLength, ctx.version),
-  [PacketType.SUBACK]: (ctx) => decodeSuback(ctx.reader, ctx.remainingLength, ctx.version),
+    decodePublish(ctx.reader, ctx.flags, ctx.remainingLength, ctx.version, ctx.limits),
+  [PacketType.PUBACK]: (ctx) =>
+    decodePuback(ctx.reader, ctx.remainingLength, ctx.version, ctx.limits),
+  [PacketType.PUBREC]: (ctx) =>
+    decodePubrec(ctx.reader, ctx.remainingLength, ctx.version, ctx.limits),
+  [PacketType.PUBREL]: (ctx) =>
+    decodePubrel(ctx.reader, ctx.remainingLength, ctx.version, ctx.limits),
+  [PacketType.PUBCOMP]: (ctx) =>
+    decodePubcomp(ctx.reader, ctx.remainingLength, ctx.version, ctx.limits),
+  [PacketType.SUBSCRIBE]: (ctx) =>
+    decodeSubscribe(ctx.reader, ctx.remainingLength, ctx.version, ctx.limits),
+  [PacketType.SUBACK]: (ctx) =>
+    decodeSuback(ctx.reader, ctx.remainingLength, ctx.version, ctx.limits),
   [PacketType.UNSUBSCRIBE]: (ctx) =>
-    decodeUnsubscribe(ctx.reader, ctx.remainingLength, ctx.version),
-  [PacketType.UNSUBACK]: (ctx) => decodeUnsuback(ctx.reader, ctx.remainingLength, ctx.version),
+    decodeUnsubscribe(ctx.reader, ctx.remainingLength, ctx.version, ctx.limits),
+  [PacketType.UNSUBACK]: (ctx) =>
+    decodeUnsuback(ctx.reader, ctx.remainingLength, ctx.version, ctx.limits),
   [PacketType.PINGREQ]: () => decodePingreq(),
   [PacketType.PINGRESP]: () => decodePingresp(),
-  [PacketType.DISCONNECT]: (ctx) => decodeDisconnect(ctx.reader, ctx.remainingLength, ctx.version),
+  [PacketType.DISCONNECT]: (ctx) =>
+    decodeDisconnect(ctx.reader, ctx.remainingLength, ctx.version, ctx.limits),
   [PacketType.AUTH]: (ctx) => {
     if (ctx.version !== "5.0") {
       return err(decodeError("PROTOCOL_ERROR", "auth packet only valid for mqtt 5.0", "§3.15"))
     }
-    return decodeAuth(ctx.reader, ctx.remainingLength)
+    return decodeAuth(ctx.reader, ctx.remainingLength, ctx.limits)
   }
 }
 
@@ -1100,7 +1158,10 @@ const PACKET_DECODERS: Readonly<Partial<Record<number, PacketDecoder>>> = {
  * @param buffer - Buffer containing the packet
  * @param version - Protocol version (default: "5.0")
  * @param offset - Starting offset in buffer (default: 0)
- * @returns Decoded packet and bytes read
+ * @param limits - Per-packet bounds on user properties, property bytes and
+ *   SUBSCRIBE/UNSUBSCRIBE entries (default: unbounded)
+ * @returns Decoded packet and bytes read, or a decode error;
+ *   `PROPERTIES_TOO_LARGE` or `QUOTA_EXCEEDED` when the packet is over `limits`
  *
  * @example
  * ```ts
@@ -1113,7 +1174,8 @@ const PACKET_DECODERS: Readonly<Partial<Record<number, PacketDecoder>>> = {
 export function decodePacket(
   buffer: Uint8Array,
   version: ProtocolVersion = "5.0",
-  offset = 0
+  offset = 0,
+  limits: DecodeLimits = {}
 ): DecodeResult<DecodedPacket> {
   const reader = new BinaryReader(buffer, offset)
   const startOffset = reader.offset
@@ -1175,7 +1237,8 @@ export function decodePacket(
     reader: payloadReader.value,
     flags,
     remainingLength,
-    version
+    version,
+    limits
   })
 
   if (!result.ok) {

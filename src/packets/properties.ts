@@ -253,16 +253,60 @@ function readPropertyValue(
 }
 
 /**
- * Decode properties from a reader.
+ * Per-packet bounds on what the decoder allocates. Each is unbounded when
+ * unset; a packet over one is refused before the decoder allocates past it.
  */
-export function decodeProperties(reader: BinaryReader): DecodeResult<RawProperties> {
+export type DecodeLimits = {
+  /**
+   * The most USER_PROPERTY pairs in one property block. Over it, decoding
+   * fails with `QUOTA_EXCEEDED` before the next pair is read.
+   */
+  readonly maximumUserProperties?: number
+  /**
+   * The longest property block, in bytes, not counting its length prefix.
+   * Over it, decoding fails with `PROPERTIES_TOO_LARGE` before any property
+   * is read.
+   */
+  readonly maximumPropertyBytes?: number
+  /**
+   * The most entries in one SUBSCRIBE (topic filter and options) or
+   * UNSUBSCRIBE (topic filter). Over it, decoding fails with
+   * `QUOTA_EXCEEDED` before the next entry is read.
+   */
+  readonly maximumSubscriptionsPerPacket?: number
+}
+
+/**
+ * Decode properties from a reader.
+ *
+ * @param reader - Reader positioned at the property length
+ * @param limits - Bounds on the block's size and user property count
+ * @returns The properties by id, or a decode error; `PROPERTIES_TOO_LARGE`
+ *   or `QUOTA_EXCEEDED` when the block is over `limits`
+ */
+export function decodeProperties(
+  reader: BinaryReader,
+  limits: DecodeLimits = {}
+): DecodeResult<RawProperties> {
   const lengthResult = reader.readVariableByteInteger()
   if (!lengthResult.ok) {
     return lengthResult
   }
 
   const length = lengthResult.value
+  const { maximumPropertyBytes, maximumUserProperties } = limits
+  if (maximumPropertyBytes !== undefined && length > maximumPropertyBytes) {
+    return err(
+      decodeError(
+        "PROPERTIES_TOO_LARGE",
+        `property length ${String(length)} exceeds maximum ${String(maximumPropertyBytes)}`,
+        "§2.2.2.1",
+        reader.offset
+      )
+    )
+  }
   const properties: RawProperties = new Map()
+  let userProperties = 0
 
   if (length === 0) {
     return ok(properties)
@@ -291,6 +335,20 @@ export function decodeProperties(reader: BinaryReader): DecodeResult<RawProperti
           reader.offset
         )
       )
+    }
+
+    if (id === PropertyId.USER_PROPERTY && maximumUserProperties !== undefined) {
+      if (userProperties >= maximumUserProperties) {
+        return err(
+          decodeError(
+            "QUOTA_EXCEEDED",
+            `user properties exceed maximum ${String(maximumUserProperties)}`,
+            "§3.3.2.3.7",
+            reader.offset
+          )
+        )
+      }
+      userProperties++
     }
 
     const valueResult = readPropertyValue(reader, meta.type)

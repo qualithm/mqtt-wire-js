@@ -106,6 +106,8 @@ export type DecodeErrorCode =
   | "INVALID_PROPERTY_ID" // Unknown or invalid property ID (§2.2.2.2)
   | "INVALID_TOPIC" // Topic validation failure
   | "INVALID_CLIENT_ID" // Client identifier validation failure
+  | "PROPERTIES_TOO_LARGE" // Property block exceeds maximumPropertyBytes
+  | "QUOTA_EXCEEDED" // Too many user properties or subscription entries in one packet
 
 /**
  * Decode error with contextual information.
