@@ -2,9 +2,14 @@
  * Stream framing tests.
  */
 
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 
-import { parsePacketFrame, readPacketFrame, StreamFramer } from "../../../codec/framing.js"
+import {
+  type FrameResult,
+  parsePacketFrame,
+  readPacketFrame,
+  StreamFramer
+} from "../../../codec/framing.js"
 
 describe("readPacketFrame", () => {
   describe("complete packets", () => {
@@ -444,5 +449,241 @@ describe("StreamFramer", () => {
 
       expect(framer.bufferedLength).toBe(0)
     })
+  })
+})
+
+/** A PUBLISH frame of exactly `totalSize` bytes, with a patterned payload. */
+function publishFrame(totalSize: number): Uint8Array {
+  let lengthBytes = 1
+  while (lengthBytes < 4 && totalSize - 1 - lengthBytes >= 128 ** lengthBytes) {
+    lengthBytes++
+  }
+  let remaining = totalSize - 1 - lengthBytes
+  const frame = new Uint8Array(totalSize)
+  frame[0] = 0x30
+  for (let i = 1; i <= lengthBytes; i++) {
+    frame[i] = (remaining & 0x7f) | (i < lengthBytes ? 0x80 : 0)
+    remaining = Math.floor(remaining / 128)
+  }
+  for (let i = 1 + lengthBytes; i < totalSize; i++) {
+    frame[i] = i % 251
+  }
+  return frame
+}
+
+/** Pushes each chunk, reading every complete packet after each push. */
+function frameAll(framer: StreamFramer, chunks: Uint8Array[]): Uint8Array[] {
+  const packets: Uint8Array[] = []
+  for (const chunk of chunks) {
+    framer.push(chunk)
+    for (let result = framer.read(); result.status !== "incomplete"; result = framer.read()) {
+      if (result.status === "error") {
+        throw new Error(result.error.message)
+      }
+      packets.push(result.packetData)
+    }
+  }
+  return packets
+}
+
+/** Splits `bytes` into 1-byte chunks. */
+function bytewise(bytes: Uint8Array): Uint8Array[] {
+  return Array.from({ length: bytes.length }, (_, i) => bytes.subarray(i, i + 1))
+}
+
+/**
+ * Runs `fn` while counting the bytes typed arrays copy through `set`, `slice`
+ * and `copyWithin`, and the calls to those and to `subarray`.
+ */
+function countCopies(fn: () => void): { bytes: number; calls: number } {
+  const proto = Object.getPrototypeOf(Uint8Array.prototype) as Uint8Array
+  const set = vi.spyOn(proto, "set")
+  const slice = vi.spyOn(proto, "slice")
+  const copyWithin = vi.spyOn(proto, "copyWithin")
+  const subarray = vi.spyOn(proto, "subarray")
+  try {
+    fn()
+    const setBytes = set.mock.calls.reduce((sum, [source]) => sum + source.length, 0)
+    const sliceBytes = slice.mock.results.reduce(
+      (sum, { value }) => sum + (value as Uint8Array).length,
+      0
+    )
+    const movedBytes = copyWithin.mock.calls.reduce(
+      (sum, [, begin, end], i) =>
+        sum + (end ?? (copyWithin.mock.contexts[i] as Uint8Array).length) - begin,
+      0
+    )
+    return {
+      bytes: setBytes + sliceBytes + movedBytes,
+      calls:
+        set.mock.calls.length +
+        slice.mock.calls.length +
+        copyWithin.mock.calls.length +
+        subarray.mock.calls.length
+    }
+  } finally {
+    for (const spy of [set, slice, copyWithin, subarray]) {
+      spy.mockRestore()
+    }
+  }
+}
+
+describe("StreamFramer reassembly cost", () => {
+  it("copies a maximum-size packet trickled 1 byte at a time linearly in its size", () => {
+    const copied = new Map<number, number>()
+    for (const size of [64 * 1024, 256 * 1024]) {
+      const packet = publishFrame(size)
+      const chunks = bytewise(packet)
+      const framer = new StreamFramer(size)
+      let packets: Uint8Array[] = []
+
+      const { bytes } = countCopies(() => {
+        packets = frameAll(framer, chunks)
+      })
+
+      expect(packets).toHaveLength(1)
+      expect(packets[0]).toEqual(packet)
+      expect(framer.bufferedLength).toBe(0)
+      // Each byte is copied in once and out once; growth adds less than that again.
+      expect(bytes).toBeGreaterThanOrEqual(2 * size)
+      expect(bytes).toBeLessThanOrEqual(4 * size)
+      copied.set(size, bytes)
+    }
+    // Quadrupling the packet quadruples the copying (quadratic would be 16x).
+    expect(copied.get(256 * 1024)! / copied.get(64 * 1024)!).toBeLessThan(5)
+  })
+
+  it("copies nothing on read while fewer bytes than the declared packet are buffered", () => {
+    const packet = publishFrame(1000)
+    const framer = new StreamFramer()
+    framer.push(packet.subarray(0, 10))
+    expect(framer.read().status).toBe("incomplete")
+
+    const chunks = bytewise(packet.subarray(10, 110))
+    const results = new Set<FrameResult>()
+    const counts = countCopies(() => {
+      for (const chunk of chunks) {
+        framer.push(chunk)
+        results.add(framer.read())
+      }
+    })
+
+    // Every incomplete read returns the same object: none is allocated.
+    expect([...results]).toEqual([{ status: "incomplete" }])
+
+    // Only each push's own 1-byte copy in: no merge, re-slice or view per read.
+    expect(counts).toEqual({ bytes: 100, calls: 100 })
+    framer.push(packet.subarray(110))
+    const result = framer.read()
+    expect(result.status).toBe("complete")
+    if (result.status === "complete") {
+      expect(result.packetData).toEqual(packet)
+    }
+  })
+})
+
+describe("StreamFramer chunk boundaries", () => {
+  const stream = new Uint8Array([
+    ...[0xc0, 0x00], // PINGREQ
+    ...publishFrame(203), // 2-byte remaining length
+    ...[0xe0, 0x00] // DISCONNECT
+  ])
+  const expected = [stream.slice(0, 2), stream.slice(2, 205), stream.slice(205)]
+
+  it("reassembles packets split at every byte boundary", () => {
+    for (let split = 0; split <= stream.length; split++) {
+      const packets = frameAll(new StreamFramer(), [
+        stream.subarray(0, split),
+        stream.subarray(split)
+      ])
+      expect(packets).toEqual(expected)
+    }
+  })
+
+  it("reassembles packets trickled 1 byte at a time", () => {
+    expect(frameAll(new StreamFramer(), bytewise(stream))).toEqual(expected)
+  })
+
+  it("returns every packet in one chunk and keeps the partial tail for the next", () => {
+    const framer = new StreamFramer()
+    const packets = frameAll(framer, [stream.subarray(0, 100)])
+    expect(packets).toEqual([expected[0]])
+    expect(framer.bufferedLength).toBe(98)
+
+    expect(frameAll(framer, [stream.subarray(100)])).toEqual(expected.slice(1))
+    expect(framer.bufferedLength).toBe(0)
+  })
+
+  it("keeps a returned packet intact while later pushes reuse the buffer", () => {
+    const framer = new StreamFramer()
+    // 124 PINGREQs and the first 2 bytes of a 5-byte PUBLISH fill 250 bytes.
+    const pings = new Uint8Array(248).fill(0).map((_, i) => (i % 2 === 0 ? 0xc0 : 0x00))
+    const first = frameAll(framer, [new Uint8Array([...pings, 0x30, 0x03])])
+    expect(first).toHaveLength(124)
+
+    // Sliding the tail to the front must not touch the packets already returned.
+    const rest = frameAll(framer, [new Uint8Array([0x00, 0x01, 0x61, 0xc0, 0x00, 0xe0, 0x00])])
+    expect(rest).toEqual([
+      new Uint8Array([0x30, 0x03, 0x00, 0x01, 0x61]),
+      new Uint8Array([0xc0, 0x00]),
+      new Uint8Array([0xe0, 0x00])
+    ])
+    expect(first.every((p) => p[0] === 0xc0 && p[1] === 0x00)).toBe(true)
+  })
+})
+
+describe("StreamFramer oversize packets", () => {
+  it("rejects an oversize packet once its trickled header declares the size", () => {
+    const framer = new StreamFramer(100)
+    framer.push(new Uint8Array([0x30]))
+    expect(framer.read().status).toBe("incomplete")
+    framer.push(new Uint8Array([0xc8])) // remaining length continues
+    expect(framer.read().status).toBe("incomplete")
+    framer.push(new Uint8Array([0x01])) // remaining length 200
+
+    const result = framer.read()
+    expect(result.status).toBe("error")
+    if (result.status === "error") {
+      expect(result.error.code).toBe("PACKET_TOO_LARGE")
+      expect(result.error.message).toBe("packet size 203 exceeds maximum 100")
+    }
+    expect(framer.bufferedLength).toBe(3)
+  })
+
+  it("rejects an oversize packet without buffering its body", () => {
+    const framer = new StreamFramer(1024)
+    const oversize = publishFrame(64 * 1024)
+    const chunks = bytewise(oversize)
+
+    let error: string | undefined
+    for (const chunk of chunks) {
+      framer.push(chunk)
+      const result = framer.read()
+      if (result.status === "error") {
+        error = result.error.code
+        break
+      }
+    }
+
+    expect(error).toBe("PACKET_TOO_LARGE")
+    expect(framer.bufferedLength).toBe(4)
+  })
+
+  it("accepts a packet of exactly the maximum size trickled 1 byte at a time", () => {
+    const packet = publishFrame(1024)
+    expect(frameAll(new StreamFramer(1024), bytewise(packet))).toEqual([packet])
+  })
+
+  it("keeps the unread tail when a large buffer shrinks after its packet", () => {
+    const large = publishFrame(100 * 1024)
+    const framer = new StreamFramer()
+    const first = frameAll(framer, [new Uint8Array([...large, 0x30, 0x03, 0x00])])
+    expect(first).toEqual([large])
+    expect(framer.bufferedLength).toBe(3)
+
+    expect(frameAll(framer, [new Uint8Array([0x01, 0x61, 0xc0, 0x00])])).toEqual([
+      new Uint8Array([0x30, 0x03, 0x00, 0x01, 0x61]),
+      new Uint8Array([0xc0, 0x00])
+    ])
   })
 })

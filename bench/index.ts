@@ -392,6 +392,35 @@ function benchmarkStreamFraming(): BenchmarkResult[] {
   results.push(chunkedResult)
   formatResult(chunkedResult)
 
+  // A maximum-size PUBLISH (256 KiB payload) reassembled from 16 KiB chunks and
+  // from 1-byte chunks: reassembly cost must stay linear in the packet size.
+  const maxPublish = encodePacket(
+    { ...PUBLISH_PACKET_LARGE, payload: new Uint8Array(256 * 1024).fill(0x42) },
+    "5.0"
+  )
+  const trickleIterations = Math.max(1, Math.min(config.benchmarkIterations, 20))
+  for (const chunkSize of [16384, 1]) {
+    const maxChunks: Uint8Array[] = []
+    for (let i = 0; i < maxPublish.length; i += chunkSize) {
+      maxChunks.push(maxPublish.subarray(i, i + chunkSize))
+    }
+    const label = chunkSize === 1 ? "1 B" : "16 KiB"
+    const result = runBenchmark(
+      `framer (256 KiB PUBLISH, ${label} chunks)`,
+      () => {
+        const framer = new StreamFramer(maxPublish.length)
+        for (const chunk of maxChunks) {
+          framer.push(chunk)
+          framer.read()
+        }
+      },
+      trickleIterations,
+      Math.min(config.warmupIterations, 3)
+    )
+    results.push(result)
+    formatResult(result)
+  }
+
   return results
 }
 
