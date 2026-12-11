@@ -15,7 +15,9 @@ const CODES: ReadonlySet<DecodeErrorCode> = new Set([
   "PROTOCOL_ERROR",
   "INVALID_PROPERTY_ID",
   "INVALID_TOPIC",
-  "INVALID_CLIENT_ID"
+  "INVALID_CLIENT_ID",
+  "PROPERTIES_TOO_LARGE",
+  "QUOTA_EXCEEDED"
 ])
 
 /**
