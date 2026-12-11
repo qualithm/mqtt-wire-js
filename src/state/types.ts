@@ -14,7 +14,7 @@ import type {
   UnsubackPacket,
   UnsubscribePacket
 } from "../packets/types.js"
-import type { ReasonCode } from "../types.js"
+import type { QoS, ReasonCode } from "../types.js"
 
 // -----------------------------------------------------------------------------
 // Connection States
@@ -115,22 +115,24 @@ export type QoS2OutboundFlow = {
 /**
  * QoS 2 inbound flow states (client → server).
  *
- * Server receives PUBLISH → sends PUBREC → awaits PUBREL → sends PUBCOMP.
+ * Server receives PUBLISH and delivers it → sends PUBREC → awaits PUBREL →
+ * sends PUBCOMP.
  */
 export type QoS2InboundState = "awaiting-pubrel" // PUBREC sent, awaiting PUBREL
 
 /**
  * QoS 2 inbound flow state (client → server).
  *
- * Server receives PUBLISH → sends PUBREC → awaits PUBREL → sends PUBCOMP.
+ * The message was delivered when its PUBLISH arrived (MQTT 5.0 §4.3.3, method
+ * A), so the flow keeps only its packet identifier until PUBREL, never the
+ * payload. A resend of the same identifier on the same connection before
+ * PUBREL is not delivered again.
  */
 export type QoS2InboundFlow = {
   /** Flow type discriminator. */
   readonly type: "qos2-inbound"
   /** Packet identifier. */
   readonly packetId: number
-  /** The PUBLISH packet being tracked. */
-  readonly packet: PublishPacket
   /** Current flow state. */
   readonly state: QoS2InboundState
   /** Timestamp when the packet was received. */
@@ -163,7 +165,7 @@ export type HookContext = {
   /**
    * Aborts when the session ends, however it ends (`reset()` included), while
    * the wire is waiting on the hook to answer: `onConnect`, `onSubscribe`,
-   * `onUnsubscribe`, and `onPublish` for a QoS 1 message under
+   * `onUnsubscribe`, and `onPublish` for a QoS 1 or QoS 2 message under
    * `pubackAfterDelivery`. Pass it to the hook's own I/O. Whatever a hook
    * returns or throws after it aborts is discarded: no acknowledgement is sent
    * for it. For a delivery the wire doesn't wait on (QoS 0, or a message it has
@@ -184,25 +186,34 @@ export type OnConnectHook = (
 ) => ConnackPacket | Promise<ConnackPacket>
 
 /**
- * How a publish hook answers a QoS 1 PUBLISH under `pubackAfterDelivery`.
+ * How a publish hook answers a QoS 1 or QoS 2 PUBLISH under `pubackAfterDelivery`.
  */
 export type PublishOutcome = {
-  /** PUBACK reason code; 0x80 or above tells the client the message was not accepted */
+  /** PUBACK or PUBREC reason code; 0x80 or above tells the client the message was not accepted */
   readonly reasonCode: ReasonCode
-  /** Human-readable reason, sent as the PUBACK's reason string (5.0) */
+  /** Human-readable reason, sent as the PUBACK's or PUBREC's reason string (5.0) */
   readonly reasonString?: string
 }
 
 /**
  * Hook called when client sends PUBLISH.
  *
- * QoS acknowledgements (PUBACK, PUBREC) are handled automatically. With
- * `pubackAfterDelivery`, a QoS 1 PUBACK waits for this hook: a hook that
- * throws withholds it and ends the session, and a returned `PublishOutcome`
- * sets its reason code.
- * MQTT 3.1.1 has no PUBACK reason code, so there a failure outcome withholds
- * the PUBACK like a throw. Outside `pubackAfterDelivery`, and for QoS 0 and 2,
- * a returned outcome is ignored.
+ * QoS acknowledgements (PUBACK, PUBREC, PUBCOMP) are handled automatically.
+ * Every QoS delivers when the PUBLISH arrives: within a connection, a QoS 2
+ * message is delivered once per packet identifier, before PUBREL, and a resend
+ * of that identifier before PUBREL gets PUBREC again without a second call.
+ * `reset()` forgets the identifiers, so a resend on a new connection is
+ * delivered again.
+ *
+ * With `pubackAfterDelivery`, the QoS 1 PUBACK and the QoS 2 PUBREC wait for
+ * this hook: a hook that throws withholds the acknowledgement and ends the
+ * session, so the client resends the message, and a returned
+ * `PublishOutcome` sets its reason code. A QoS 2 failure outcome (0x80 or
+ * above) ends that flow, so no PUBREL is expected for it. MQTT 3.1.1 has no
+ * PUBACK or PUBREC reason code, so there a failure outcome withholds the
+ * acknowledgement like a throw. Outside `pubackAfterDelivery` the
+ * acknowledgement goes out first; outside `pubackAfterDelivery`, and for QoS
+ * 0, a returned outcome is ignored.
  * The packet's topic is already resolved from topic alias if applicable.
  */
 export type OnPublishHook = (
@@ -306,6 +317,21 @@ export type MqttWireOptions = {
    */
   readonly pubackAfterDelivery?: boolean
   /**
+   * The most QoS 1 and QoS 2 publishes the client may have unacknowledged at
+   * once: QoS 1 messages awaiting their PUBACK plus QoS 2 packet identifiers
+   * awaiting PUBREL. A PUBLISH beyond it ends the session with DISCONNECT 0x93
+   * (Receive maximum exceeded). Advertise the same value as the CONNACK's
+   * `receiveMaximum` property so clients stay within it. 1 to 65535; default
+   * 65535.
+   */
+  readonly receiveMaximum?: number
+  /**
+   * The highest QoS the server accepts on an inbound PUBLISH. A PUBLISH above
+   * it ends the session with DISCONNECT 0x9B (QoS not supported). Advertise
+   * the same value as the CONNACK's `maximumQoS` property. Default 2.
+   */
+  readonly maximumQoS?: QoS
+  /**
    * How long, in milliseconds, a session that `disconnect()` or an error is
    * closing waits for `onSend` to take its final DISCONNECT before it ends
    * anyway. A transport
@@ -324,5 +350,7 @@ export const DEFAULT_WIRE_OPTIONS: Required<MqttWireOptions> = {
   retryInterval: 5000,
   maxRetries: 3,
   pubackAfterDelivery: false,
+  receiveMaximum: 65535,
+  maximumQoS: 2,
   closeTimeoutMs: 5000
 }
