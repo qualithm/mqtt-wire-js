@@ -108,21 +108,50 @@ const packet = writer.toUint8Array()
 
 ### Acknowledge after delivery
 
-By default a QoS 1 PUBACK is sent before `onPublish` runs. Set `pubackAfterDelivery` to acknowledge
-only once the hook resolves. A hook that throws ends the session with no PUBACK for that message, so
-the client resends it when it reconnects. To refuse one message and keep the session, return a
-`PublishOutcome` with a `reasonCode` of 0x80 or above instead of throwing.
+`onPublish` runs when a PUBLISH arrives, at every QoS. A QoS 2 message is delivered once per packet
+identifier: the wire keeps only that identifier until PUBREL, answers a resend before then with
+PUBREC alone, and sends PUBCOMP only after delivery.
+
+By default the QoS 1 PUBACK and the QoS 2 PUBREC are sent before `onPublish` runs. Set
+`pubackAfterDelivery` to acknowledge only once the hook resolves. A hook that throws ends the
+session with no PUBACK or PUBREC for that message, so the client resends it when it reconnects. To
+refuse one message and keep the session, return a `PublishOutcome` with a `reasonCode` of 0x80 or
+above instead of throwing; it goes out as the PUBACK's or PUBREC's reason code, and a refused QoS 2
+message keeps no state. MQTT 3.1.1 has no reason code there, so a refusal withholds the
+acknowledgement.
 
 ```ts
 const wire = new MqttWire(hooks, { pubackAfterDelivery: true })
+```
+
+### Limit inbound publishes
+
+`receiveMaximum` caps the QoS 1 and QoS 2 publishes a client may leave unacknowledged: QoS 1
+messages awaiting PUBACK plus QoS 2 identifiers awaiting PUBREL. One more ends the session with
+DISCONNECT 0x93. `maximumQoS` refuses any PUBLISH above it with DISCONNECT 0x9B. Advertise the same
+values in the CONNACK so clients stay within them.
+
+```ts
+const wire = new MqttWire(
+  {
+    ...hooks,
+    onConnect: () => ({
+      type: PacketType.CONNACK,
+      sessionPresent: false,
+      reasonCode: 0x00,
+      properties: { receiveMaximum: 32, maximumQoS: 1 }
+    })
+  },
+  { receiveMaximum: 32, maximumQoS: 1 }
+)
 ```
 
 ### Cancel hook work when the session ends
 
 `onConnect`, `onPublish`, `onSubscribe` and `onUnsubscribe` receive a second argument with a
 `signal`. While the wire waits on a hook to answer (a CONNECT, a SUBSCRIBE, an UNSUBSCRIBE, or a QoS
-1 PUBLISH under `pubackAfterDelivery`), the signal aborts when the session ends, however it ends.
-Pass it to the hook's own I/O. Whatever a hook returns or throws after the signal aborts is
+1 or QoS 2 PUBLISH under `pubackAfterDelivery`), the signal aborts when the session ends, however it
+ends. Pass it to the hook's own I/O. Whatever a hook returns or throws after the signal aborts is
 discarded, so no CONNACK or acknowledgement goes out for it. A delivery the wire doesn't wait on
 (QoS 0, or a message already acknowledged) gets a signal that never aborts, since the client won't
 resend it. The next session gets a fresh signal.
