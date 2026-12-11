@@ -76,12 +76,12 @@ describe("testing/harness", () => {
       // Client sends PUBLISH QoS 2
       await harness.clientPublish("test/topic", "hello", { qos: 2, packetId: 1 })
       expect(harness.lastSentPacketOfType(PacketType.PUBREC)).toBeDefined()
-      expect(harness.hookCalls.onPublish).toHaveLength(0) // Not yet delivered
+      expect(harness.hookCalls.onPublish).toHaveLength(1) // Delivered on PUBLISH
 
       // Client sends PUBREL
       await harness.clientPubrel(1)
       expect(harness.lastSentPacketOfType(PacketType.PUBCOMP)).toBeDefined()
-      expect(harness.hookCalls.onPublish).toHaveLength(1) // Now delivered
+      expect(harness.hookCalls.onPublish).toHaveLength(1) // Not delivered again
     })
 
     it("handles client SUBSCRIBE", async () => {

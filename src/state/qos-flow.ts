@@ -244,24 +244,20 @@ export class QoSFlowTracker {
   /**
    * Start tracking an inbound QoS 2 flow.
    *
-   * Called when we receive a QoS 2 PUBLISH and send PUBREC.
+   * Called once a QoS 2 PUBLISH has been delivered and its PUBREC accepts it.
+   * Only the packet identifier is kept, never the message.
    *
-   * @param packet - PUBLISH packet received
+   * @param packetId - Packet identifier of the PUBLISH received
    * @param timestamp - Receive timestamp
    */
-  startQoS2Inbound(packet: PublishPacket, timestamp: number): void {
-    if (packet.packetId === undefined) {
-      throw new Error("QoS 2 packet must have packetId")
-    }
-
+  startQoS2Inbound(packetId: number, timestamp: number): void {
     const flow: QoS2InboundFlow = {
       type: "qos2-inbound",
-      packetId: packet.packetId,
-      packet,
+      packetId,
       state: "awaiting-pubrel",
       receivedAt: timestamp
     }
-    this.inbound.set(packet.packetId, flow)
+    this.inbound.set(packetId, flow)
   }
 
   /**
