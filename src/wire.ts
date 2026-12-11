@@ -173,8 +173,16 @@ export class MqttWire {
   /** Aborts the hooks in flight when the session ends; replaced by `reset()`. */
   private hookAbort = new AbortController()
   private clientKeepAlive = 0
-  /** Inbound QoS 1 and new QoS 2 publishes received but not yet acknowledged. */
+  /**
+   * Inbound publishes holding a Receive Maximum slot that no PUBACK sent or
+   * QoS 2 id recorded accounts for yet.
+   */
   private inboundUnacknowledged = 0
+  /**
+   * QoS 2 packet ids whose delivery is in flight. Each resolves once it ends:
+   * false when the delivery threw, since the session is closing.
+   */
+  private readonly qos2Deliveries = new Map<number, Promise<boolean>>()
   /** The server's Receive Maximum for inbound publishes. */
   private readonly serverReceiveMaximum: number
 
@@ -675,9 +683,7 @@ export class MqttWire {
     }
 
     const { packetId } = packet
-    if (packet.qos === 2 && this.qosFlows.hasInbound(packetId)) {
-      // A resend before PUBREL: already delivered, so acknowledge it again only.
-      await this.sendPacket({ type: PacketType.PUBREC, packetId })
+    if (packet.qos === 2 && (await this.answerQoS2Resend(packetId))) {
       return
     }
 
@@ -688,18 +694,52 @@ export class MqttWire {
       return
     }
 
+    if (packet.qos === 1) {
+      await this.handleQoS1Publish(resolvedPacket, packetId)
+    } else {
+      await this.handleQoS2Publish(resolvedPacket, packetId)
+    }
+  }
+
+  /**
+   * Answer a QoS 2 PUBLISH whose id this connection already holds, without
+   * delivering it again. A resend while the first copy is still being
+   * delivered waits for that delivery, then gets PUBREC only if it was
+   * accepted. Resolves false when the id is new.
+   */
+  private async answerQoS2Resend(packetId: number): Promise<boolean> {
+    if (!this.qosFlows.hasInbound(packetId)) {
+      const delivering = this.qos2Deliveries.get(packetId)
+      if (delivering === undefined) {
+        return false
+      }
+      const { generation } = this
+      if (
+        !(await delivering) ||
+        generation !== this.generation ||
+        !this.isConnected ||
+        !this.qosFlows.hasInbound(packetId)
+      ) {
+        return true
+      }
+    }
+    await this.sendPacket({ type: PacketType.PUBREC, packetId })
+    return true
+  }
+
+  /**
+   * Hold a Receive Maximum slot for an inbound publish until the returned
+   * function releases it; later calls, and calls after `reset()`, do nothing.
+   */
+  private holdInboundSlot(): () => void {
     const { generation } = this
     this.inboundUnacknowledged += 1
-    try {
-      if (packet.qos === 1) {
-        await this.handleQoS1Publish(resolvedPacket, packetId)
-      } else {
-        await this.handleQoS2Publish(resolvedPacket, packetId)
-      }
-    } finally {
-      if (generation === this.generation) {
+    let held = true
+    return () => {
+      if (held && generation === this.generation) {
         this.inboundUnacknowledged -= 1
       }
+      held = false
     }
   }
 
@@ -708,11 +748,17 @@ export class MqttWire {
     if (this.options.pubackAfterDelivery) {
       // Deliver, then acknowledge: a hook that throws skips the PUBACK, so
       // the client still holds the message and resends it.
-      const { signal } = this.hookAbort
-      const answer = this.ackFor(puback, await this.deliverAwaited(packet, signal))
-      // The hook may have ended the session; nothing follows its DISCONNECT.
-      if (answer !== undefined && !signal.aborted && this.isConnected) {
-        await this.sendPacket(answer)
+      const release = this.holdInboundSlot()
+      try {
+        const { signal } = this.hookAbort
+        const answer = this.ackFor(puback, await this.deliverAwaited(packet, signal))
+        release()
+        // The hook may have ended the session; nothing follows its DISCONNECT.
+        if (answer !== undefined && !signal.aborted && this.isConnected) {
+          await this.sendPacket(answer)
+        }
+      } finally {
+        release()
       }
     } else {
       // QoS 1: Send PUBACK, then deliver
@@ -725,29 +771,57 @@ export class MqttWire {
 
   /**
    * Deliver a new QoS 2 message (MQTT 5.0 §4.3.3, method A): only its packet
-   * id is kept until PUBREL, so a resend isn't delivered twice.
+   * id is kept until PUBREL, so a resend isn't delivered twice. Until the
+   * delivery ends, a resend or PUBREL for the id waits on it.
    */
   private async handleQoS2Publish(packet: PublishPacket, packetId: number): Promise<void> {
+    const { generation } = this
+    let settle: (delivered: boolean) => void = () => undefined
+    const delivery = new Promise<boolean>((resolve) => {
+      settle = resolve
+    })
+    let delivered = false
+    this.qos2Deliveries.set(packetId, delivery)
     const pubrec: PubrecPacket = { type: PacketType.PUBREC, packetId }
-    if (this.options.pubackAfterDelivery) {
-      // Deliver, then acknowledge: a hook that throws skips the PUBREC, so
-      // the client still holds the message and resends it.
+    try {
+      if (this.options.pubackAfterDelivery) {
+        await this.deliverQoS2ThenAck(packet, pubrec)
+      } else {
+        this.qosFlows.startQoS2Inbound(packetId, Date.now())
+        await this.sendPacket(pubrec)
+        if (this.hooks.onPublish) {
+          await this.hooks.onPublish(packet, DELIVERED)
+        }
+      }
+      delivered = true
+    } finally {
+      if (generation === this.generation && this.qos2Deliveries.get(packetId) === delivery) {
+        this.qos2Deliveries.delete(packetId)
+      }
+      settle(delivered)
+    }
+  }
+
+  /**
+   * Deliver, then acknowledge: a hook that throws skips the PUBREC, so the
+   * client still holds the message and resends it. A failure reason code ends
+   * the flow, so no id is kept for it.
+   */
+  private async deliverQoS2ThenAck(packet: PublishPacket, pubrec: PubrecPacket): Promise<void> {
+    const release = this.holdInboundSlot()
+    try {
       const { signal } = this.hookAbort
       const answer = this.ackFor(pubrec, await this.deliverAwaited(packet, signal))
+      release()
       if (answer === undefined || signal.aborted || !this.isConnected) {
         return
       }
       if ((answer.reasonCode ?? 0x00) < 0x80) {
-        this.qosFlows.startQoS2Inbound(packetId, Date.now())
+        this.qosFlows.startQoS2Inbound(pubrec.packetId, Date.now())
       }
-      // A failure reason code ends the flow, so no id is kept for it.
       await this.sendPacket(answer)
-    } else {
-      this.qosFlows.startQoS2Inbound(packetId, Date.now())
-      await this.sendPacket(pubrec)
-      if (this.hooks.onPublish) {
-        await this.hooks.onPublish(packet, DELIVERED)
-      }
+    } finally {
+      release()
     }
   }
 
@@ -776,6 +850,14 @@ export class MqttWire {
   private async handlePubrel(packet: PubrelPacket): Promise<void> {
     if (!this.isConnected) {
       return
+    }
+    const delivering = this.qos2Deliveries.get(packet.packetId)
+    if (delivering !== undefined) {
+      // PUBCOMP never precedes delivery: wait for the delivery in flight.
+      const { generation } = this
+      if (!(await delivering) || generation !== this.generation || this.isClosed()) {
+        return
+      }
     }
     // The message was delivered at PUBLISH; PUBREL only releases its id.
     const flow = this.qosFlows.handlePubrel(packet)
@@ -1081,6 +1163,7 @@ export class MqttWire {
     this.sessionEnded = false
     this.closing = false
     this.inboundUnacknowledged = 0
+    this.qos2Deliveries.clear()
     this.qosFlows.clear()
     this.packetIds.reset()
     this.clientReceiveMaximum = 65535

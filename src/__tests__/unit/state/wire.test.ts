@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest"
+import { describe, expect, it, type Mock, vi } from "vitest"
 
 import { PacketType } from "../../../constants.js"
 import { decodePacket } from "../../../packets/decode.js"
@@ -15,7 +15,7 @@ import type {
   UnsubscribePacket
 } from "../../../packets/types.js"
 import type { QoSFlowTracker } from "../../../state/qos-flow.js"
-import type { LifecycleHooks, MqttWireOptions } from "../../../state/types.js"
+import type { LifecycleHooks, MqttWireOptions, OnPublishHook } from "../../../state/types.js"
 import type { QoS, ReasonCode } from "../../../types.js"
 import { MqttWire, ProtocolError, StateError } from "../../../wire.js"
 
@@ -2714,5 +2714,251 @@ describe("MqttWire inbound QoS 2 and flow control", () => {
 
     expect(onPublish).toHaveBeenCalledTimes(1)
     expect(wire.isConnected).toBe(true)
+  })
+})
+
+describe("MqttWire inbound publishes across concurrent receive() calls", () => {
+  /** A PUBLISH from the client. */
+  function inbound(packetId: number, qos: QoS = 2, dup = false): PublishPacket {
+    return {
+      type: PacketType.PUBLISH,
+      topic: "t",
+      packetId,
+      payload: new Uint8Array([1]),
+      qos,
+      retain: false,
+      dup
+    }
+  }
+
+  /** Let every pending microtask run. */
+  async function flush(): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  }
+
+  /** An onPublish hook that stays pending until released, and whose answer is set per test. */
+  function heldHook(outcome?: { reasonCode: ReasonCode } | Error): {
+    onPublish: Mock<OnPublishHook>
+    release: () => void
+  } {
+    const releases: (() => void)[] = []
+    const onPublish = vi.fn<OnPublishHook>(async () => {
+      await new Promise<void>((resolve) => releases.push(resolve))
+      if (outcome instanceof Error) {
+        throw outcome
+      }
+      return outcome
+    })
+    return {
+      onPublish,
+      release: () => {
+        releases.splice(0).forEach((resolve) => {
+          resolve()
+        })
+      }
+    }
+  }
+
+  it("delivers a QoS 2 resend that arrives during the first delivery only once", async () => {
+    const { onPublish, release } = heldHook()
+    const { wire, sentPackets } = createWire(
+      { onPublish },
+      { pubackAfterDelivery: true, receiveMaximum: 1 }
+    )
+    await connectClient(wire)
+    const before = sentPackets.length
+
+    const first = receivePacket(wire, inbound(1))
+    await flush()
+    const resend = receivePacket(wire, inbound(1, 2, true))
+    await flush()
+    expect(sentPackets.length).toBe(before)
+    release()
+    await Promise.all([first, resend])
+
+    expect(onPublish).toHaveBeenCalledTimes(1)
+    expect(sentPackets.slice(before).map(decodeAck)).toEqual([
+      { type: PacketType.PUBREC, reasonCode: 0x00 },
+      { type: PacketType.PUBREC, reasonCode: 0x00 }
+    ])
+    expect(wire.isConnected).toBe(true)
+  })
+
+  it("sends nothing for a resend whose first delivery was refused", async () => {
+    const { onPublish, release } = heldHook({ reasonCode: 0x83 })
+    const { wire, sentPackets } = createWire({ onPublish }, { pubackAfterDelivery: true })
+    await connectClient(wire)
+    const before = sentPackets.length
+
+    const first = receivePacket(wire, inbound(1))
+    await flush()
+    const resend = receivePacket(wire, inbound(1, 2, true))
+    await flush()
+    release()
+    await Promise.all([first, resend])
+
+    expect(onPublish).toHaveBeenCalledTimes(1)
+    expect(sentPackets.slice(before).map(decodeAck)).toEqual([
+      { type: PacketType.PUBREC, reasonCode: 0x83 }
+    ])
+  })
+
+  it("sends no PUBREC for a resend whose first delivery threw", async () => {
+    const { onPublish, release } = heldHook(new Error("forward failed"))
+    const { wire, sentPackets } = createWire({ onPublish }, { pubackAfterDelivery: true })
+    await connectClient(wire)
+    const before = sentPackets.length
+
+    const first = receivePacket(wire, inbound(1))
+    await flush()
+    const resend = receivePacket(wire, inbound(1, 2, true))
+    await flush()
+    release()
+    await Promise.all([first, resend])
+
+    expect(onPublish).toHaveBeenCalledTimes(1)
+    expect(sentPackets.slice(before).map((p) => decodeSent(p).type)).toEqual([
+      PacketType.DISCONNECT
+    ])
+  })
+
+  it("sends no PUBREC for a resend waiting on a delivery that reset() overtook", async () => {
+    const { onPublish, release } = heldHook()
+    const { wire, sentPackets } = createWire({ onPublish }, { pubackAfterDelivery: true })
+    await connectClient(wire)
+    const before = sentPackets.length
+
+    const first = receivePacket(wire, inbound(1))
+    await flush()
+    const resend = receivePacket(wire, inbound(1, 2, true))
+    await flush()
+    wire.reset()
+    release()
+    await Promise.all([first, resend])
+
+    expect(sentPackets.length).toBe(before)
+  })
+
+  it("counts a QoS 2 message in delivery once against receiveMaximum", async () => {
+    const { onPublish, release } = heldHook()
+    const { wire, sentPackets } = createWire({ onPublish }, { receiveMaximum: 2 })
+    await connectClient(wire)
+    const before = sentPackets.length
+
+    const first = receivePacket(wire, inbound(1))
+    await flush()
+    const second = receivePacket(wire, inbound(2))
+    await flush()
+    release()
+    await Promise.all([first, second])
+
+    expect(sentPackets.slice(before).map((p) => decodeSent(p).type)).toEqual([
+      PacketType.PUBREC,
+      PacketType.PUBREC
+    ])
+    expect(wire.isConnected).toBe(true)
+  })
+
+  it("frees a QoS 1 slot once its PUBACK is sent, while its delivery still runs", async () => {
+    const { onPublish, release } = heldHook()
+    const { wire, sentPackets } = createWire({ onPublish }, { receiveMaximum: 1 })
+    await connectClient(wire)
+    const before = sentPackets.length
+
+    const first = receivePacket(wire, inbound(1, 1))
+    await flush()
+    const second = receivePacket(wire, inbound(2, 1))
+    await flush()
+    release()
+    await Promise.all([first, second])
+
+    expect(sentPackets.slice(before).map((p) => decodeSent(p).type)).toEqual([
+      PacketType.PUBACK,
+      PacketType.PUBACK
+    ])
+    expect(wire.isConnected).toBe(true)
+  })
+
+  it("frees a QoS 1 slot under pubackAfterDelivery once the PUBACK goes out", async () => {
+    let releaseSend: () => void = () => undefined
+    const sentPackets: Uint8Array[] = []
+    const onSend = vi.fn(async (data: Uint8Array) => {
+      sentPackets.push(data)
+      if (decodeSent(data).type === PacketType.PUBACK && sentPackets.length === 2) {
+        await new Promise<void>((resolve) => {
+          releaseSend = resolve
+        })
+      }
+    })
+    const wire = new MqttWire(
+      {
+        onSend,
+        onConnect: () => ({ type: PacketType.CONNACK, sessionPresent: false, reasonCode: 0x00 }),
+        onPublish: vi.fn()
+      },
+      { receiveMaximum: 1, pubackAfterDelivery: true }
+    )
+    await connectClient(wire)
+
+    const first = receivePacket(wire, inbound(1, 1))
+    await flush()
+    const second = receivePacket(wire, inbound(2, 1))
+    await flush()
+    releaseSend()
+    await Promise.all([first, second])
+
+    expect(sentPackets.slice(1).map((p) => decodeSent(p).type)).toEqual([
+      PacketType.PUBACK,
+      PacketType.PUBACK
+    ])
+    expect(wire.isConnected).toBe(true)
+  })
+
+  it("holds a PUBREL's PUBCOMP until the QoS 2 delivery in flight ends", async () => {
+    const events: string[] = []
+    let release: () => void = () => undefined
+    const { wire, sentPackets } = createWire({
+      onPublish: async () => {
+        await new Promise<void>((resolve) => {
+          release = resolve
+        })
+        events.push("delivered")
+      }
+    })
+    await connectClient(wire)
+    const before = sentPackets.length
+
+    const publishing = receivePacket(wire, inbound(1))
+    await flush()
+    const releasing = receivePacket(wire, { type: PacketType.PUBREL, packetId: 1 })
+    await flush()
+    expect(sentPackets.slice(before).map((p) => decodeSent(p).type)).toEqual([PacketType.PUBREC])
+    release()
+    await Promise.all([publishing, releasing])
+
+    expect(events).toEqual(["delivered"])
+    expect(sentPackets.slice(before).map(decodeAck)).toEqual([
+      { type: PacketType.PUBREC, reasonCode: 0x00 },
+      { type: PacketType.PUBCOMP, reasonCode: 0x00 }
+    ])
+  })
+
+  it("sends no PUBCOMP when the delivery a PUBREL waits on ends the session", async () => {
+    const { onPublish, release } = heldHook(new Error("forward failed"))
+    const { wire, sentPackets } = createWire({ onPublish })
+    await connectClient(wire)
+    const before = sentPackets.length
+
+    const publishing = receivePacket(wire, inbound(1))
+    await flush()
+    const releasing = receivePacket(wire, { type: PacketType.PUBREL, packetId: 1 })
+    await flush()
+    release()
+    await Promise.all([publishing, releasing])
+
+    expect(sentPackets.slice(before).map((p) => decodeSent(p).type)).toEqual([
+      PacketType.PUBREC,
+      PacketType.DISCONNECT
+    ])
   })
 })

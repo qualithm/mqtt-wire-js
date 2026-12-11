@@ -125,8 +125,8 @@ export type QoS2InboundState = "awaiting-pubrel" // PUBREC sent, awaiting PUBREL
  *
  * The message was delivered when its PUBLISH arrived (MQTT 5.0 §4.3.3, method
  * A), so the flow keeps only its packet identifier until PUBREL, never the
- * payload. A resend of the same identifier before PUBREL is not delivered
- * again.
+ * payload. A resend of the same identifier on the same connection before
+ * PUBREL is not delivered again.
  */
 export type QoS2InboundFlow = {
   /** Flow type discriminator. */
@@ -199,9 +199,11 @@ export type PublishOutcome = {
  * Hook called when client sends PUBLISH.
  *
  * QoS acknowledgements (PUBACK, PUBREC, PUBCOMP) are handled automatically.
- * Every QoS delivers when the PUBLISH arrives: a QoS 2 message is delivered
- * once per packet identifier, before PUBREL, and a resend of that identifier
- * before PUBREL gets PUBREC again without a second call.
+ * Every QoS delivers when the PUBLISH arrives: within a connection, a QoS 2
+ * message is delivered once per packet identifier, before PUBREL, and a resend
+ * of that identifier before PUBREL gets PUBREC again without a second call.
+ * `reset()` forgets the identifiers, so a resend on a new connection is
+ * delivered again.
  *
  * With `pubackAfterDelivery`, the QoS 1 PUBACK and the QoS 2 PUBREC wait for
  * this hook: a hook that throws withholds the acknowledgement and ends the
@@ -210,7 +212,8 @@ export type PublishOutcome = {
  * above) ends that flow, so no PUBREL is expected for it. MQTT 3.1.1 has no
  * PUBACK or PUBREC reason code, so there a failure outcome withholds the
  * acknowledgement like a throw. Outside `pubackAfterDelivery` the
- * acknowledgement goes out first, and for QoS 0 a returned outcome is ignored.
+ * acknowledgement goes out first; outside `pubackAfterDelivery`, and for QoS
+ * 0, a returned outcome is ignored.
  * The packet's topic is already resolved from topic alias if applicable.
  */
 export type OnPublishHook = (

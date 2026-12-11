@@ -108,9 +108,10 @@ const packet = writer.toUint8Array()
 
 ### Acknowledge after delivery
 
-`onPublish` runs when a PUBLISH arrives, at every QoS. A QoS 2 message is delivered once per packet
-identifier: the wire keeps only that identifier until PUBREL, answers a resend before then with
-PUBREC alone, and sends PUBCOMP only after delivery.
+`onPublish` runs when a PUBLISH arrives, at every QoS. Within a connection, a QoS 2 message is
+delivered once per packet identifier: the wire keeps only that identifier until PUBREL, answers a
+resend before then with PUBREC alone, and sends PUBCOMP only after delivery. `reset()` forgets the
+identifiers, so a resend on a new connection is delivered again.
 
 By default the QoS 1 PUBACK and the QoS 2 PUBREC are sent before `onPublish` runs. Set
 `pubackAfterDelivery` to acknowledge only once the hook resolves. A hook that throws ends the
