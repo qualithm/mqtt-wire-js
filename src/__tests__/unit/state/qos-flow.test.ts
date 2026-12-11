@@ -202,17 +202,14 @@ describe("QoSFlowTracker", () => {
   describe("QoS 2 inbound", () => {
     it("tracks inbound QoS 2 flow", () => {
       const tracker = new QoSFlowTracker()
-      const packet = makePublish(1, 2)
-
-      tracker.startQoS2Inbound(packet, Date.now())
+      tracker.startQoS2Inbound(1, Date.now())
       expect(tracker.inboundCount).toBe(1)
       expect(tracker.hasInbound(1)).toBe(true)
     })
 
     it("completes inbound flow on PUBREL", () => {
       const tracker = new QoSFlowTracker()
-      const packet = makePublish(1, 2)
-      tracker.startQoS2Inbound(packet, Date.now())
+      tracker.startQoS2Inbound(1, Date.now())
 
       const pubrel: PubrelPacket = { type: PacketType.PUBREL, packetId: 1 }
       const flow = tracker.handlePubrel(pubrel)
@@ -227,17 +224,6 @@ describe("QoSFlowTracker", () => {
       const tracker = new QoSFlowTracker()
       const pubrel: PubrelPacket = { type: PacketType.PUBREL, packetId: 99 }
       expect(tracker.handlePubrel(pubrel)).toBeUndefined()
-    })
-
-    it("throws for QoS 2 inbound packet without packetId", () => {
-      const tracker = new QoSFlowTracker()
-      const packet: PublishPacket = {
-        ...makePublish(1, 2),
-        packetId: undefined
-      }
-      expect(() => {
-        tracker.startQoS2Inbound(packet, Date.now())
-      }).toThrow("packetId")
     })
   })
 
@@ -295,7 +281,6 @@ describe("QoSFlowTracker", () => {
     it("restores flows from session state", () => {
       const tracker = new QoSFlowTracker()
       const packet1 = makePublish(1, 1)
-      const packet2 = makePublish(2, 2)
 
       tracker.restore(
         [
@@ -311,7 +296,6 @@ describe("QoSFlowTracker", () => {
           {
             type: "qos2-inbound",
             packetId: 2,
-            packet: packet2,
             state: "awaiting-pubrel",
             receivedAt: Date.now()
           }
@@ -326,7 +310,7 @@ describe("QoSFlowTracker", () => {
     it("clears all flows", () => {
       const tracker = new QoSFlowTracker()
       tracker.startQoS1Outbound(makePublish(1, 1), Date.now())
-      tracker.startQoS2Inbound(makePublish(2, 2), Date.now())
+      tracker.startQoS2Inbound(2, Date.now())
 
       tracker.clear()
 
@@ -350,8 +334,8 @@ describe("QoSFlowTracker", () => {
     it("gets all inbound flows for persistence", () => {
       const tracker = new QoSFlowTracker()
       const now = Date.now()
-      tracker.startQoS2Inbound(makePublish(1, 2), now)
-      tracker.startQoS2Inbound(makePublish(2, 2), now)
+      tracker.startQoS2Inbound(1, now)
+      tracker.startQoS2Inbound(2, now)
 
       const allInbound = tracker.getAllInbound()
 
@@ -364,14 +348,13 @@ describe("QoSFlowTracker", () => {
   describe("flow retrieval", () => {
     it("gets inbound flow by packet ID", () => {
       const tracker = new QoSFlowTracker()
-      const packet = makePublish(1, 2)
-      tracker.startQoS2Inbound(packet, Date.now())
+      tracker.startQoS2Inbound(1, Date.now())
 
       const flow = tracker.getInbound(1)
 
       expect(flow).toBeDefined()
       expect(flow?.packetId).toBe(1)
-      expect(flow?.packet.topic).toBe("test/topic")
+      expect(flow).not.toHaveProperty("packet")
     })
 
     it("returns undefined for unknown inbound packet ID", () => {
