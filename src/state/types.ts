@@ -245,12 +245,12 @@ export type OnUnsubscribeHook = (
 
 /**
  * Hook called once when a session ends, however it ends: a client DISCONNECT
- * (`packet`), a refused CONNECT, a protocol error or keepalive timeout, a hook
- * that threw (`reason`), or a local `disconnect()` or `reset()`. It runs after
- * `onSend` has taken any DISCONNECT the server sends (after an error, after at
- * most `closeTimeoutMs`), so it is the place to close the transport.
- * A session starts when `receive()` first gets bytes; `reset()` on a wire that
- * never received any doesn't call it.
+ * (`packet`), a refused CONNECT, a protocol error, a connect or keepalive
+ * timeout, a hook that threw (`reason`), or a local `disconnect()` or
+ * `reset()`. It runs after `onSend` has taken any DISCONNECT the server sends
+ * (after an error, after at most `closeTimeoutMs`), so it is the place to close
+ * the transport. A session starts when `receive()` first gets bytes or the
+ * connect timeout passes; `reset()` on a wire that has neither doesn't call it.
  */
 export type OnDisconnectHook = (packet?: DisconnectPacket, reason?: Error) => void | Promise<void>
 
@@ -260,7 +260,7 @@ export type OnDisconnectHook = (packet?: DisconnectPacket, reason?: Error) => vo
 export type OnSendHook = (data: Uint8Array) => void | Promise<void>
 
 /**
- * Hook called once when a protocol error, a keepalive timeout or a throwing
+ * Hook called once when a protocol error, a connect or keepalive timeout or a throwing
  * hook ends the session, and for a throw from `onDisconnect` itself. On a
  * connected MQTT 5.0 session it runs after the wire has handed its
  * reason-coded DISCONNECT to `onSend` (or waited `closeTimeoutMs` for it), so the
@@ -338,12 +338,32 @@ export type MqttWireOptions = {
    * that never drains can't hold the session open.
    */
   readonly closeTimeoutMs?: number
+  /**
+   * How long, in milliseconds, a connection has to get its CONNECT accepted.
+   * The deadline starts when the wire is created (after `reset()`, when the
+   * next bytes arrive) and covers both receiving the CONNECT and `onConnect`
+   * resolving: a peer that sends nothing, sends part of a CONNECT, or whose
+   * `onConnect` is still pending when it passes, ends the session with a
+   * `ProtocolError` ("connect timeout") through `onError` and `onDisconnect`,
+   * and a pending `onConnect` sees its signal abort. Default 10000; 0 turns
+   * the deadline off.
+   */
+  readonly connectTimeoutMs?: number
+  /**
+   * The longest keepalive, in seconds, the server allows. A CONNECT asking
+   * for 0 (no keepalive) or for more is held to this value instead: on MQTT
+   * 5.0 the CONNACK carries it as Server Keep Alive, and the wire enforces it
+   * on every version. A Server Keep Alive the `onConnect` hook sets on its
+   * CONNACK takes precedence. 1 to 65535; unset by default, so the client's
+   * value stands.
+   */
+  readonly serverKeepAlive?: number
 }
 
 /**
  * Default options.
  */
-export const DEFAULT_WIRE_OPTIONS: Required<MqttWireOptions> = {
+export const DEFAULT_WIRE_OPTIONS: Required<Omit<MqttWireOptions, "serverKeepAlive">> = {
   maximumPacketSize: 268435455, // MAX_VARIABLE_BYTE_INTEGER
   topicAliasMaximum: 0,
   keepAliveMultiplier: 1.5,
@@ -352,5 +372,6 @@ export const DEFAULT_WIRE_OPTIONS: Required<MqttWireOptions> = {
   pubackAfterDelivery: false,
   receiveMaximum: 65535,
   maximumQoS: 2,
-  closeTimeoutMs: 5000
+  closeTimeoutMs: 5000,
+  connectTimeoutMs: 10_000
 }

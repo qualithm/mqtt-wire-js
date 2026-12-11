@@ -147,6 +147,28 @@ const wire = new MqttWire(
 )
 ```
 
+### Bound idle connections
+
+A connection must get its CONNECT accepted within `connectTimeoutMs` (10000 ms by default). The
+deadline starts when the wire is created and covers both receiving the CONNECT and `onConnect`
+resolving, so a peer that sends nothing, sends part of a CONNECT, or stalls your `onConnect` ends
+with a `ProtocolError` ("connect timeout") through `onError` and `onDisconnect`, and the pending
+`onConnect` sees its signal abort. `reset()` clears the deadline; a wire reused afterwards starts a
+new one when it next receives bytes. 0 turns the deadline off.
+
+Any packet other than CONNECT before it ends the session as a protocol error (0x82), with nothing
+sent back. A packet that arrives while `onConnect` is still running waits for it, and is handled
+only if the CONNECT is accepted.
+
+A client's keepAlive of 0 turns keepalive off. Set `serverKeepAlive` (in seconds) to hold every
+session to a keepalive: a CONNECT asking for 0 or for more gets this value instead, sent as Server
+Keep Alive in the MQTT 5.0 CONNACK and enforced on every version. A Server Keep Alive your
+`onConnect` sets on the CONNACK takes precedence.
+
+```ts
+const wire = new MqttWire(hooks, { connectTimeoutMs: 10_000, serverKeepAlive: 60 })
+```
+
 ### Cancel hook work when the session ends
 
 `onConnect`, `onPublish`, `onSubscribe` and `onUnsubscribe` receive a second argument with a
@@ -190,9 +212,9 @@ nothing else. `publish()` rejects with a `StateError`, and acknowledgements for 
 are dropped. The state is `disconnected` by the time `onDisconnect` runs.
 
 `onDisconnect` runs exactly once per session, on every version and however the session ends: a
-client DISCONNECT (passed as the first argument), a refused CONNECT, a protocol error or keepalive
-timeout, a hook that threw (the error as the second argument), or your own `disconnect()` or
-`reset()`. It runs after the last bytes the wire sends.
+client DISCONNECT (passed as the first argument), a refused CONNECT, a protocol error, a connect or
+keepalive timeout, a hook that threw (the error as the second argument), or your own `disconnect()`
+or `reset()`. It runs after the last bytes the wire sends.
 
 ```ts
 import {
