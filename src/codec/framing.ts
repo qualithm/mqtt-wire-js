@@ -74,6 +74,41 @@ export function readPacketFrame(
   offset: number,
   maxPacketSize = MAX_PACKET_SIZE
 ): FrameResult {
+  const header = readFrameHeader(buffer, offset, maxPacketSize)
+  if (header.status !== "header") {
+    return header
+  }
+  const { totalSize } = header
+
+  // Check if we have the complete packet
+  if (offset + totalSize > buffer.length) {
+    return { status: "incomplete" }
+  }
+
+  // Extract the complete packet data
+  const packetData = buffer.subarray(offset, offset + totalSize)
+
+  return {
+    status: "complete",
+    packetData,
+    bytesConsumed: totalSize
+  }
+}
+
+/** Result of reading a fixed header: the packet's total size once it is known. */
+type FrameHeaderResult =
+  | { status: "header"; totalSize: number }
+  | Extract<FrameResult, { status: "incomplete" | "error" }>
+
+/**
+ * Reads the fixed header at `offset` and checks the declared packet size
+ * against the cap, without needing the rest of the packet.
+ */
+function readFrameHeader(
+  buffer: Uint8Array,
+  offset: number,
+  maxPacketSize: number
+): FrameHeaderResult {
   // Need at least 2 bytes (fixed header byte + at least 1 remaining length byte)
   if (offset >= buffer.length) {
     return { status: "incomplete" }
@@ -111,8 +146,7 @@ export function readPacketFrame(
   }
 
   const { value: remainingLength, bytesRead: remainingLengthSize } = remainingLengthResult.value
-  const headerSize = 1 + remainingLengthSize
-  const totalSize = headerSize + remainingLength
+  const totalSize = 1 + remainingLengthSize + remainingLength
 
   // Check packet size limit
   if (totalSize > maxPacketSize) {
@@ -127,19 +161,7 @@ export function readPacketFrame(
     }
   }
 
-  // Check if we have the complete packet
-  if (offset + totalSize > buffer.length) {
-    return { status: "incomplete" }
-  }
-
-  // Extract the complete packet data
-  const packetData = buffer.subarray(offset, offset + totalSize)
-
-  return {
-    status: "complete",
-    packetData,
-    bytesConsumed: totalSize
-  }
+  return { status: "header", totalSize }
 }
 
 /**
@@ -194,13 +216,26 @@ export function parsePacketFrame(buffer: Uint8Array, offset = 0): DecodeResult<P
 // Stream Buffer
 // -----------------------------------------------------------------------------
 
+/** Smallest receive buffer allocated once data arrives. */
+const MIN_CAPACITY = 256
+
+/** An idle receive buffer above this size is released rather than kept. */
+const RETAIN_CAPACITY = 64 * 1024
+
+/** Longest fixed header: 1 type byte plus a 4-byte remaining length. */
+const MAX_FIXED_HEADER_SIZE = 5
+
+const EMPTY = new Uint8Array(0)
+
 /**
  * A buffer that accumulates chunks and extracts complete packets.
  *
  * This class handles the complexity of MQTT framing over a byte stream:
- * - Accumulates incoming chunks
- * - Extracts complete packets
- * - Manages partial packet state
+ * - Accumulates incoming chunks in one growable buffer, so reassembling a
+ *   packet costs time linear in its size however it is split
+ * - Rejects a packet whose declared size exceeds the cap as soon as its fixed
+ *   header is buffered
+ * - Returns each packet as its own copy, so a later push never changes it
  *
  * @example
  * ```ts
@@ -222,10 +257,12 @@ export function parsePacketFrame(buffer: Uint8Array, offset = 0): DecodeResult<P
  * ```
  */
 export class StreamFramer {
-  private chunks: Uint8Array[] = []
-  private totalLength = 0
-  private buffer: Uint8Array | null = null
-  private bufferOffset = 0
+  /** Owned receive buffer; live bytes are `[start, end)`. */
+  private buffer: Uint8Array = EMPTY
+  private start = 0
+  private end = 0
+  /** Total size of the packet at `start` once its fixed header is parsed, else 0. */
+  private needed = 0
   private readonly maxPacketSize: number
 
   /**
@@ -241,14 +278,13 @@ export class StreamFramer {
    * Gets the number of buffered bytes.
    */
   get bufferedLength(): number {
-    if (this.buffer !== null) {
-      return this.buffer.length - this.bufferOffset
-    }
-    return this.totalLength
+    return this.end - this.start
   }
 
   /**
    * Pushes a chunk of data into the buffer.
+   *
+   * The chunk is copied, so the caller may reuse it afterwards.
    *
    * @param chunk - The data chunk to add
    */
@@ -257,108 +293,65 @@ export class StreamFramer {
       return
     }
 
-    // If we have an existing buffer with unconsumed data, move it back to chunks
-    if (this.buffer !== null && this.bufferOffset < this.buffer.length) {
-      this.chunks.push(this.buffer.subarray(this.bufferOffset))
-      this.totalLength = this.buffer.length - this.bufferOffset
+    if (this.end + chunk.length > this.buffer.length) {
+      this.makeRoom(chunk.length)
     }
 
-    this.chunks.push(chunk)
-    this.totalLength += chunk.length
-    this.buffer = null
-    this.bufferOffset = 0
+    this.buffer.set(chunk, this.end)
+    this.end += chunk.length
   }
 
   /**
    * Attempts to read a complete packet from the buffer.
    *
    * If a complete packet is available, it is removed from the buffer
-   * and returned. If not enough data is available, returns incomplete.
-   * If the data is malformed, returns an error.
+   * and returned as a copy. If not enough data is available, returns
+   * incomplete without copying anything. If the data is malformed, or the
+   * fixed header declares a packet larger than the maximum, returns an error.
    *
    * @returns Frame result
    */
   read(): FrameResult {
-    this.consolidate()
-
-    if (this.buffer === null || this.bufferOffset >= this.buffer.length) {
+    const buffered = this.end - this.start
+    if (buffered === 0 || buffered < this.needed) {
       return { status: "incomplete" }
     }
 
-    const result = readPacketFrame(this.buffer, this.bufferOffset, this.maxPacketSize)
-
-    if (result.status === "complete") {
-      // Copy the packet data (since we'll modify bufferOffset)
-      const packetData = this.buffer.slice(
-        this.bufferOffset,
-        this.bufferOffset + result.bytesConsumed
+    if (this.needed === 0) {
+      const headerEnd = Math.min(this.end, this.start + MAX_FIXED_HEADER_SIZE)
+      const header = readFrameHeader(
+        this.buffer.subarray(this.start, headerEnd),
+        0,
+        this.maxPacketSize
       )
-      this.bufferOffset += result.bytesConsumed
-      this.compact()
-
-      return {
-        status: "complete",
-        packetData,
-        bytesConsumed: result.bytesConsumed
+      if (header.status !== "header") {
+        return header
+      }
+      this.needed = header.totalSize
+      if (buffered < this.needed) {
+        return { status: "incomplete" }
       }
     }
 
-    return result
-  }
+    const bytesConsumed = this.needed
+    // A copy, not a view: decoded packets keep subarrays of it, and the
+    // buffer is overwritten by later pushes.
+    const packetData = this.buffer.slice(this.start, this.start + bytesConsumed)
+    this.start += bytesConsumed
+    this.needed = 0
 
-  /**
-   * Consolidates all chunks into a single buffer.
-   */
-  private consolidate(): void {
-    if (this.buffer !== null) {
-      return // Already consolidated
+    if (this.start === this.end) {
+      this.start = 0
+      this.end = 0
+      if (this.buffer.length > RETAIN_CAPACITY) {
+        this.buffer = EMPTY
+      }
     }
 
-    if (this.chunks.length === 0) {
-      return
-    }
-
-    if (this.chunks.length === 1) {
-      this.buffer = this.chunks[0]
-      this.chunks = []
-      this.totalLength = 0
-      this.bufferOffset = 0
-      return
-    }
-
-    // Merge all chunks
-    const merged = new Uint8Array(this.totalLength)
-    let offset = 0
-    for (const chunk of this.chunks) {
-      merged.set(chunk, offset)
-      offset += chunk.length
-    }
-
-    this.buffer = merged
-    this.chunks = []
-    this.totalLength = 0
-    this.bufferOffset = 0
-  }
-
-  /**
-   * Compacts the buffer by removing consumed data.
-   *
-   * Only compacts when a significant portion has been consumed.
-   */
-  private compact(): void {
-    if (this.buffer === null) {
-      return
-    }
-
-    const remaining = this.buffer.length - this.bufferOffset
-
-    // Compact if we've consumed more than half the buffer
-    if (this.bufferOffset > this.buffer.length / 2 && remaining > 0) {
-      this.buffer = this.buffer.slice(this.bufferOffset)
-      this.bufferOffset = 0
-    } else if (remaining === 0) {
-      this.buffer = null
-      this.bufferOffset = 0
+    return {
+      status: "complete",
+      packetData,
+      bytesConsumed
     }
   }
 
@@ -366,9 +359,34 @@ export class StreamFramer {
    * Clears all buffered data.
    */
   clear(): void {
-    this.chunks = []
-    this.totalLength = 0
-    this.buffer = null
-    this.bufferOffset = 0
+    this.buffer = EMPTY
+    this.start = 0
+    this.end = 0
+    this.needed = 0
+  }
+
+  /**
+   * Makes room for `incoming` more bytes after `end`.
+   *
+   * Live bytes slide to the front only when the consumed prefix is at least as
+   * long as them, and otherwise the buffer at least doubles, so the bytes
+   * moved stay linear in the bytes pushed.
+   */
+  private makeRoom(incoming: number): void {
+    const live = this.end - this.start
+    const required = live + incoming
+
+    if (this.start >= live && required <= this.buffer.length) {
+      this.buffer.copyWithin(0, this.start, this.end)
+    } else {
+      const doubled = Math.max(MIN_CAPACITY, this.buffer.length * 2)
+      const capacity = Math.max(required, Math.min(doubled, this.maxPacketSize + incoming))
+      const grown = new Uint8Array(capacity)
+      grown.set(this.buffer.subarray(this.start, this.end))
+      this.buffer = grown
+    }
+
+    this.start = 0
+    this.end = live
   }
 }
