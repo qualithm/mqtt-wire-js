@@ -164,4 +164,4 @@ export {
 } from "./state/index.js"
 
 // MqttWire
-export { MqttWire, ProtocolError, StateError } from "./wire.js"
+export { ConnectTimeoutError, MqttWire, ProtocolError, StateError } from "./wire.js"
