@@ -344,18 +344,22 @@ export type MqttWireOptions = {
    * next bytes arrive) and covers both receiving the CONNECT and `onConnect`
    * resolving: a peer that sends nothing, sends part of a CONNECT, or whose
    * `onConnect` is still pending when it passes, ends the session with a
-   * `ProtocolError` ("connect timeout") through `onError` and `onDisconnect`,
-   * and a pending `onConnect` sees its signal abort. Default 10000; 0 turns
-   * the deadline off.
+   * `ConnectTimeoutError` (reason code 0x8D) through `onError` and
+   * `onDisconnect`, and a pending `onConnect` sees its signal abort. A CONNACK
+   * already handed to `onSend` gets up to `closeTimeoutMs` to go out first; an
+   * accepting one keeps the session. Default 10000; 0 turns the deadline off.
    */
   readonly connectTimeoutMs?: number
   /**
    * The longest keepalive, in seconds, the server allows. A CONNECT asking
    * for 0 (no keepalive) or for more is held to this value instead: on MQTT
    * 5.0 the CONNACK carries it as Server Keep Alive, and the wire enforces it
-   * on every version. A Server Keep Alive the `onConnect` hook sets on its
-   * CONNACK takes precedence. 1 to 65535; unset by default, so the client's
-   * value stands.
+   * on every version. MQTT 3.1.1 can't tell the client, so a 3.1.1 client
+   * asking for 0 or more is timed out at this value without knowing it. A
+   * Server Keep Alive the `onConnect` hook sets on a 5.0 CONNACK takes
+   * precedence, and one of 0 turns keepalive off. An integer from 1 to 65535;
+   * the constructor throws a `RangeError` otherwise. Unset by default, so the
+   * client's value stands.
    */
   readonly serverKeepAlive?: number
 }

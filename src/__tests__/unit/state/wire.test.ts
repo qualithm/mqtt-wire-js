@@ -17,7 +17,7 @@ import type {
 import type { QoSFlowTracker } from "../../../state/qos-flow.js"
 import type { LifecycleHooks, MqttWireOptions, OnPublishHook } from "../../../state/types.js"
 import type { QoS, ReasonCode } from "../../../types.js"
-import { MqttWire, ProtocolError, StateError } from "../../../wire.js"
+import { ConnectTimeoutError, MqttWire, ProtocolError, StateError } from "../../../wire.js"
 
 /**
  * Helper to create MqttWire with mock hooks.
@@ -3081,7 +3081,10 @@ describe("MqttWire connect timeout", () => {
     expect(ended.wire.connectionState).toBe("disconnected")
     expect(ended.onError).toHaveBeenCalledTimes(1)
     const error = ended.onError.mock.calls[0]?.[0] as ProtocolError
+    expect(error).toBeInstanceOf(ConnectTimeoutError)
     expect(error).toBeInstanceOf(ProtocolError)
+    expect(error.name).toBe("ConnectTimeoutError")
+    expect(error.reasonCode).toBe(0x8d)
     expect(error.message).toBe("connect timeout")
     expect(ended.onDisconnect).toHaveBeenCalledTimes(1)
     expect(ended.onDisconnect.mock.calls[0]?.[1]).toBe(error)
@@ -3250,6 +3253,160 @@ describe("MqttWire connect timeout", () => {
     }
   })
 
+  it("keeps the default deadline for an explicit undefined connectTimeoutMs", async () => {
+    vi.useFakeTimers()
+    try {
+      const timed = timedWire({ connectTimeoutMs: undefined, closeTimeoutMs: undefined })
+
+      await vi.advanceTimersByTimeAsync(9_999)
+      expect(timed.onDisconnect).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+
+      expectTimedOut(timed)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([Number.NaN, Number.POSITIVE_INFINITY, -1])(
+    "arms no deadline for connectTimeoutMs %p",
+    (connectTimeoutMs) => {
+      vi.useFakeTimers()
+      try {
+        timedWire({ connectTimeoutMs })
+
+        expect(vi.getTimerCount()).toBe(0)
+      } finally {
+        vi.useRealTimers()
+      }
+    }
+  )
+
+  it("unrefs its timers, so a wire never keeps the process alive", async () => {
+    /** Whether the timer keeps the process alive; Deno's numeric timers can't say. */
+    const refs = (timer: unknown): boolean =>
+      (timer as { hasRef?: () => boolean } | null)?.hasRef?.() ?? false
+    const timed = timedWire()
+    const timers = timed.wire as unknown as { connectTimer: unknown; keepAliveTimer: unknown }
+    expect(timers.connectTimer).not.toBeNull()
+    expect(refs(timers.connectTimer)).toBe(false)
+
+    await connectClient(timed.wire, { keepAlive: 60 })
+    expect(timers.keepAliveTimer).not.toBeNull()
+    expect(refs(timers.keepAliveTimer)).toBe(false)
+    timed.wire.reset()
+  })
+
+  it("lets a pending accepting CONNACK go out, and keeps the session", async () => {
+    vi.useFakeTimers()
+    try {
+      let sent: () => void = () => undefined
+      const onSend = vi.fn(
+        async () =>
+          new Promise<void>((resolve) => {
+            sent = resolve
+          })
+      )
+      const timed = timedWire({ connectTimeoutMs: 10_000, closeTimeoutMs: 5_000 }, { onSend })
+      const connecting = receivePacket(timed.wire, CONNECT)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(onSend).toHaveBeenCalledTimes(1)
+
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(timed.onDisconnect).not.toHaveBeenCalled()
+      sent()
+      await connecting
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(timed.wire.isConnected).toBe(true)
+      expect(timed.onError).not.toHaveBeenCalled()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("ends the session only after a pending refusing CONNACK goes out", async () => {
+    vi.useFakeTimers()
+    try {
+      const events: string[] = []
+      let sent: () => void = () => undefined
+      const timed = timedWire(
+        { connectTimeoutMs: 10_000 },
+        {
+          onConnect: () => ({ type: PacketType.CONNACK, sessionPresent: false, reasonCode: 0x87 }),
+          onSend: async () =>
+            new Promise<void>((resolve) => {
+              sent = () => {
+                events.push("sent")
+                resolve()
+              }
+            }),
+          onDisconnect: () => {
+            events.push("onDisconnect")
+          }
+        }
+      )
+      const connecting = receivePacket(timed.wire, CONNECT)
+
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(events).toEqual([])
+      sent()
+      await connecting
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(events).toEqual(["sent", "onDisconnect"])
+      expect(timed.onError).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("gives a CONNACK that never sends closeTimeoutMs, then ends the session", async () => {
+    vi.useFakeTimers()
+    try {
+      const timed = timedWire(
+        { connectTimeoutMs: 10_000, closeTimeoutMs: 1_000 },
+        { onSend: async () => new Promise<void>(() => undefined) }
+      )
+      void receivePacket(timed.wire, CONNECT)
+
+      await vi.advanceTimersByTimeAsync(10_999)
+      expect(timed.onDisconnect).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+
+      expect(timed.wire.connectionState).toBe("disconnected")
+      expect(timed.onError.mock.calls[0]?.[0]).toBeInstanceOf(ConnectTimeoutError)
+      expect(timed.onDisconnect).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("releases a packet waiting on an onConnect that ignores its signal", async () => {
+    vi.useFakeTimers()
+    try {
+      const timed = timedWire(
+        { connectTimeoutMs: 10_000 },
+        { onConnect: async () => new Promise<ConnackPacket>(() => undefined) }
+      )
+      void receivePacket(timed.wire, CONNECT)
+      await vi.advanceTimersByTimeAsync(0)
+      let settled = false
+      const pinging = receivePacket(timed.wire, { type: PacketType.PINGREQ }).then(() => {
+        settled = true
+      })
+
+      await vi.advanceTimersByTimeAsync(10_000)
+      await pinging
+
+      expect(settled).toBe(true)
+      expectTimedOut(timed)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it("arms no deadline when connectTimeoutMs is 0", async () => {
     vi.useFakeTimers()
     try {
@@ -3283,14 +3440,73 @@ describe("MqttWire serverKeepAlive", () => {
     return { wire, connack: decoded.value.packet, onError }
   }
 
-  /** The session survives until just before `seconds` of silence, then times out. */
+  /** The session survives until 1.5 times `seconds` of silence, and times out then. */
   async function expectEnforced(wire: MqttWire, onError: Mock, seconds: number): Promise<void> {
-    await vi.advanceTimersByTimeAsync(seconds * 1_000 - 1)
+    await vi.advanceTimersByTimeAsync(seconds * 1_500 - 1)
     expect(wire.isConnected).toBe(true)
-    await vi.advanceTimersByTimeAsync(seconds * 1_000)
+    await vi.advanceTimersByTimeAsync(1)
     expect(wire.connectionState).toBe("disconnected")
-    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: "keepalive timeout" }))
+    expect(onError).toHaveBeenCalledTimes(1)
+    const error = onError.mock.calls[0]?.[0] as ProtocolError
+    expect(error.message).toBe("keepalive timeout")
+    expect(error.reasonCode).toBe(0x8d)
+    expect(error).not.toBeInstanceOf(ConnectTimeoutError)
   }
+
+  it.each([0, -1, 1.5, 65536, Number.NaN, Number.POSITIVE_INFINITY])(
+    "throws on construction for serverKeepAlive %p",
+    (serverKeepAlive) => {
+      expect(() => createWire({}, { serverKeepAlive })).toThrow(RangeError)
+    }
+  )
+
+  it.each([1, 65535])("accepts serverKeepAlive %p and sends it for keepAlive 0", async (value) => {
+    const { connack } = await connectWith(0, { serverKeepAlive: value })
+
+    expect(connack.properties?.serverKeepAlive).toBe(value)
+  })
+
+  it("leaves a client keepAlive equal to it unchanged, and enforces it", async () => {
+    vi.useFakeTimers()
+    try {
+      const { wire, connack, onError } = await connectWith(60)
+
+      expect(connack.properties?.serverKeepAlive).toBeUndefined()
+      await expectEnforced(wire, onError, 60)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("turns keepalive off for a Server Keep Alive of 0 that onConnect set", async () => {
+    vi.useFakeTimers()
+    try {
+      const { wire, connack } = await connectWith(
+        30,
+        { serverKeepAlive: 60 },
+        {
+          onConnect: () => ({
+            type: PacketType.CONNACK,
+            sessionPresent: false,
+            reasonCode: 0x00,
+            properties: { serverKeepAlive: 0 }
+          })
+        }
+      )
+
+      expect(connack.properties?.serverKeepAlive).toBe(0)
+      expect(vi.getTimerCount()).toBe(0)
+      expect(wire.isConnected).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("lets an explicit undefined keep the client's value", async () => {
+    const { connack } = await connectWith(0, { serverKeepAlive: undefined })
+
+    expect(connack.properties?.serverKeepAlive).toBeUndefined()
+  })
 
   it("overrides a client keepAlive of 0, sends it in the CONNACK and enforces it", async () => {
     vi.useFakeTimers()

@@ -152,18 +152,25 @@ const wire = new MqttWire(
 A connection must get its CONNECT accepted within `connectTimeoutMs` (10000 ms by default). The
 deadline starts when the wire is created and covers both receiving the CONNECT and `onConnect`
 resolving, so a peer that sends nothing, sends part of a CONNECT, or stalls your `onConnect` ends
-with a `ProtocolError` ("connect timeout") through `onError` and `onDisconnect`, and the pending
-`onConnect` sees its signal abort. `reset()` clears the deadline; a wire reused afterwards starts a
-new one when it next receives bytes. 0 turns the deadline off.
+with a `ConnectTimeoutError` through `onError` and `onDisconnect`, and the pending `onConnect` sees
+its signal abort. Its reason code is 0x8D, as for a keepalive timeout; check
+`error instanceof ConnectTimeoutError` to tell them apart. A CONNACK already handed to `onSend` gets
+up to `closeTimeoutMs` to go out first, and an accepting one keeps the session. `reset()` clears the
+deadline; a wire reused afterwards starts a new one when it next receives bytes. 0 turns the
+deadline off. The wire's timers never keep the process alive.
 
 Any packet other than CONNECT before it ends the session as a protocol error (0x82), with nothing
 sent back. A packet that arrives while `onConnect` is still running waits for it, and is handled
 only if the CONNECT is accepted.
 
-A client's keepAlive of 0 turns keepalive off. Set `serverKeepAlive` (in seconds) to hold every
-session to a keepalive: a CONNECT asking for 0 or for more gets this value instead, sent as Server
-Keep Alive in the MQTT 5.0 CONNACK and enforced on every version. A Server Keep Alive your
-`onConnect` sets on the CONNACK takes precedence.
+A client's keepAlive of 0 turns keepalive off. Set `serverKeepAlive` (in seconds, an integer from 1
+to 65535) to hold every session to a keepalive: a CONNECT asking for 0 or for more gets this value
+instead, sent as Server Keep Alive in the MQTT 5.0 CONNACK and enforced on every version. A Server
+Keep Alive your `onConnect` sets on a 5.0 CONNACK takes precedence; one of 0 turns keepalive off.
+
+MQTT 3.1.1 has no Server Keep Alive, so a 3.1.1 client asking for 0 or for more than the cap isn't
+told it: it keeps its own interval and is disconnected after 1.5 times the cap of silence. Only
+3.1.1 clients that ask for a keepAlive at or below the cap work well under it.
 
 ```ts
 const wire = new MqttWire(hooks, { connectTimeoutMs: 10_000, serverKeepAlive: 60 })
