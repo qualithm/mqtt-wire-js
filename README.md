@@ -202,6 +202,28 @@ told it: it keeps its own interval and is disconnected after 1.5 times the cap o
 const wire = new MqttWire(hooks, { connectTimeoutMs: 10_000, serverKeepAlive: 60 })
 ```
 
+### Bound PINGREQ replies
+
+A PINGREQ is 2 bytes, so one read can carry thousands. The wire answers at most
+`maximumPingsPerKeepAlive` PINGREQs (4 by default) per keepalive period: the session's keepalive, or
+60 seconds when keepalive is off. `pingLimitAction` decides what happens past it: `"drop"` (the
+default) leaves the extra PINGREQs unanswered and keeps the session, since a PINGRESP only signals
+liveness; `"disconnect"` ends the session with DISCONNECT 0x97 (Quota exceeded) on a connected MQTT
+5.0 session, and closes it otherwise. `Infinity` answers every PINGREQ.
+
+Set `batchReplies` to hand everything the wire sends while handling one `receive()` chunk to
+`onSend` in a single call, in order, once the chunk is handled, instead of one call per packet. A
+CONNACK still goes out on its own, a DISCONNECT the server ends the session with carries the
+collected replies ahead of it, and sends outside `receive()` are unchanged. It is off by default.
+
+```ts
+const wire = new MqttWire(hooks, {
+  maximumPingsPerKeepAlive: 4,
+  pingLimitAction: "disconnect",
+  batchReplies: true
+})
+```
+
 ### Cancel hook work when the session ends
 
 `onConnect`, `onPublish`, `onSubscribe` and `onUnsubscribe` receive a second argument with a
