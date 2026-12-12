@@ -20,6 +20,7 @@ export type {
   OnSubscribeHook,
   OnUnsubscribeHook,
   OutboundFlow,
+  PingLimitAction,
   PublishOutcome,
   QoS1InboundFlow,
   QoS1OutboundFlow,

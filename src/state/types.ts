@@ -390,7 +390,38 @@ export type MqttWireOptions = {
    * `RangeError` otherwise. Default `Infinity` (unbounded).
    */
   readonly maximumSubscriptionsPerPacket?: number
+  /**
+   * The most PINGREQs the wire answers per keepalive period: the session's
+   * keepalive in seconds, or 60 seconds when keepalive is off. Past it,
+   * `pingLimitAction` decides what happens to the extra PINGREQs. A positive
+   * integer or `Infinity`; the constructor throws a `RangeError` otherwise.
+   * Default 4.
+   */
+  readonly maximumPingsPerKeepAlive?: number
+  /**
+   * What the wire does with a PINGREQ past `maximumPingsPerKeepAlive`:
+   * `"drop"` leaves it unanswered and keeps the session, since a PINGRESP only
+   * signals liveness; `"disconnect"` ends the session with DISCONNECT 0x97
+   * (Quota exceeded) on a connected MQTT 5.0 session, and closes it otherwise.
+   * The constructor throws a `RangeError` for any other value. Default
+   * `"drop"`.
+   */
+  readonly pingLimitAction?: PingLimitAction
+  /**
+   * Collect the packets the wire sends while one `receive()` call is handling
+   * its chunk, and hand them to `onSend` together, in order, once the chunk is
+   * handled, instead of one `onSend` call per packet. A CONNACK still goes out
+   * on its own, and a DISCONNECT the server ends the session with carries the
+   * collected packets ahead of it. Sends outside `receive()` are unchanged.
+   * Off by default.
+   */
+  readonly batchReplies?: boolean
 }
+
+/**
+ * What the wire does with a PINGREQ past `maximumPingsPerKeepAlive`.
+ */
+export type PingLimitAction = "drop" | "disconnect"
 
 /**
  * Default options.
@@ -408,5 +439,8 @@ export const DEFAULT_WIRE_OPTIONS: Required<Omit<MqttWireOptions, "serverKeepAli
   connectTimeoutMs: 10_000,
   maximumUserProperties: Number.POSITIVE_INFINITY,
   maximumPropertyBytes: Number.POSITIVE_INFINITY,
-  maximumSubscriptionsPerPacket: Number.POSITIVE_INFINITY
+  maximumSubscriptionsPerPacket: Number.POSITIVE_INFINITY,
+  maximumPingsPerKeepAlive: 4,
+  pingLimitAction: "drop",
+  batchReplies: false
 }
