@@ -143,7 +143,33 @@ function resolveOptions(options: MqttWireOptions): ResolvedWireOptions {
   checkLimit("maximumUserProperties", resolved.maximumUserProperties, 0)
   checkLimit("maximumPropertyBytes", resolved.maximumPropertyBytes, 0)
   checkLimit("maximumSubscriptionsPerPacket", resolved.maximumSubscriptionsPerPacket, 1)
+  checkLimit("maximumPingsPerKeepAlive", resolved.maximumPingsPerKeepAlive, 1)
+  const action: unknown = resolved.pingLimitAction
+  if (action !== "drop" && action !== "disconnect") {
+    throw new RangeError(`pingLimitAction must be "drop" or "disconnect", got ${String(action)}`)
+  }
   return resolved
+}
+
+/** The PINGREQ count window, in milliseconds, for a session with keepalive off. */
+const PING_WINDOW_WITHOUT_KEEPALIVE_MS = 60_000
+
+/** Join `parts` into one buffer, in order. */
+function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
+  if (parts.length === 1) {
+    return parts[0]
+  }
+  let length = 0
+  for (const part of parts) {
+    length += part.length
+  }
+  const joined = new Uint8Array(length)
+  let offset = 0
+  for (const part of parts) {
+    joined.set(part, offset)
+    offset += part.length
+  }
+  return joined
 }
 
 /** Let a timer not keep the process alive, where the runtime supports it. */
@@ -245,6 +271,15 @@ export class MqttWire {
   /** Aborts the hooks in flight when the session ends; replaced by `reset()`. */
   private hookAbort = new AbortController()
   private clientKeepAlive = 0
+  /** When the current PINGREQ count window started (ms since epoch). */
+  private pingWindowStart = 0
+  /** PINGREQs answered in the current window. */
+  private pingsInWindow = 0
+  /**
+   * Encoded packets waiting to go out together when the `receive()` call that
+   * owns this batch finishes; null when no batch is collecting.
+   */
+  private replyBatch: Uint8Array[] | null = null
   /**
    * Inbound publishes holding a Receive Maximum slot that no PUBACK sent or
    * QoS 2 id recorded accounts for yet.
@@ -367,6 +402,33 @@ export class MqttWire {
     this.lastActivity = Date.now()
     const { generation } = this
 
+    if (!this.options.batchReplies || this.replyBatch !== null) {
+      // Unbatched, or a concurrent call's sends join the batch already collecting.
+      await this.handleFrames(generation)
+      return
+    }
+    const batch: Uint8Array[] = []
+    this.replyBatch = batch
+    try {
+      await this.handleFrames(generation)
+    } finally {
+      if (this.replyBatch === batch) {
+        this.replyBatch = null
+      }
+    }
+    if (batch.length === 0 || generation !== this.generation) {
+      // Nothing to send, or reset() ended the session that owned the replies.
+      return
+    }
+    try {
+      await this.transmit(batch.splice(0))
+    } catch (error) {
+      await this.closeOnHookError(error)
+    }
+  }
+
+  /** Decode and handle every complete frame the framer holds. */
+  private async handleFrames(generation: number): Promise<void> {
     for (
       let frame = this.framer.read();
       frame.status !== "incomplete";
@@ -1107,6 +1169,26 @@ export class MqttWire {
       return
     }
 
+    const now = Date.now()
+    const windowMs =
+      this.clientKeepAlive === 0 ? PING_WINDOW_WITHOUT_KEEPALIVE_MS : this.clientKeepAlive * 1000
+    if (now - this.pingWindowStart >= windowMs) {
+      this.pingWindowStart = now
+      this.pingsInWindow = 0
+    }
+    if (this.pingsInWindow >= this.options.maximumPingsPerKeepAlive) {
+      if (this.options.pingLimitAction === "disconnect") {
+        await this.handleProtocolError(
+          new ProtocolError(
+            `pingreq rate exceeds ${String(this.options.maximumPingsPerKeepAlive)} per keepalive`,
+            0x97
+          )
+        )
+      }
+      return
+    }
+    this.pingsInWindow++
+
     await this.sendPacket({ type: PacketType.PINGRESP })
   }
 
@@ -1205,6 +1287,14 @@ export class MqttWire {
       return
     }
     this.sessionEnded = true
+    if (this.replyBatch !== null && this.replyBatch.length > 0) {
+      // Replies collected before the session ended go out before onDisconnect.
+      try {
+        await this.withinCloseTimeout(this.transmit(this.replyBatch.splice(0)))
+      } catch {
+        // The transport is going away; the session still ends.
+      }
+    }
     if (this.hooks.onDisconnect) {
       // Pass only what this end has, as each path did before.
       if (reason !== undefined) {
@@ -1333,9 +1423,28 @@ export class MqttWire {
       )
     }
     const data = encodePacket(packet, this.protocolVersion)
+    const batch = this.replyBatch
+    if (batch === null) {
+      await this.transmit([data])
+      return
+    }
+    if (packet.type === PacketType.CONNACK) {
+      // A connect timeout waits on the CONNACK's own send.
+      await this.transmit([data])
+      return
+    }
+    batch.push(data)
+    if (packet.type === PacketType.DISCONNECT) {
+      // The session's last packet: the collected replies go out ahead of it.
+      await this.transmit(batch.splice(0))
+    }
+  }
+
+  /** Hand `parts` to `onSend` as one buffer. */
+  private async transmit(parts: readonly Uint8Array[]): Promise<void> {
     this.lastActivity = Date.now()
     try {
-      await this.hooks.onSend(data)
+      await this.hooks.onSend(concatBytes(parts))
     } catch (error) {
       // Remembered so a hook-error close doesn't send through a failed transport.
       this.lastSendError = error
@@ -1376,6 +1485,8 @@ export class MqttWire {
    * bytes `receive()` gets start a new one.
    */
   reset(): void {
+    // A reset drops the replies collected for the session it ends.
+    this.replyBatch = null
     // endSession calls the hook synchronously, before its first await, so the
     // flags below are cleared only after it has seen them.
     this.endSession().catch((error: unknown) => {
@@ -1394,6 +1505,8 @@ export class MqttWire {
     this.clientMaximumPacketSize = 268435455
     this.clientTopicAliasMaximum = 0
     this.clientKeepAlive = 0
+    this.pingWindowStart = 0
+    this.pingsInWindow = 0
     this.connectReceived = false
     this.connecting = null
     this.connackSend = null

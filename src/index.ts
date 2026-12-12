@@ -145,6 +145,7 @@ export type {
   OnUnsubscribeHook,
   OutboundAliasResult,
   OutboundFlow,
+  PingLimitAction,
   PublishOutcome,
   QoS1InboundFlow,
   QoS1OutboundFlow,
