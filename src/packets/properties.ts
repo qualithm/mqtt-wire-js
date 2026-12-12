@@ -312,13 +312,16 @@ export function decodeProperties(
     return ok(properties)
   }
 
-  const endOffset = reader.offset + length
-  if (!reader.hasRemaining(length)) {
-    return err(decodeError("INCOMPLETE", "not enough bytes for properties", "§2.2.2"))
+  // Properties are read inside their declared length: one that runs past it
+  // is MALFORMED_PACKET, never a read of the fields that follow (§2.2.2.1).
+  const sectionResult = reader.subReader(length)
+  if (!sectionResult.ok) {
+    return sectionResult
   }
+  const section = sectionResult.value
 
-  while (reader.offset < endOffset) {
-    const idResult = reader.readVariableByteInteger()
+  while (!section.isAtEnd) {
+    const idResult = section.readVariableByteInteger()
     if (!idResult.ok) {
       return idResult
     }
@@ -332,7 +335,7 @@ export function decodeProperties(
           "INVALID_PROPERTY_ID",
           `unknown property id: ${String(id)}`,
           "§2.2.2.2",
-          reader.offset
+          section.offset
         )
       )
     }
@@ -344,14 +347,14 @@ export function decodeProperties(
             "QUOTA_EXCEEDED",
             `user properties exceed maximum ${String(maximumUserProperties)}`,
             "§3.3.2.3.7",
-            reader.offset
+            section.offset
           )
         )
       }
       userProperties++
     }
 
-    const valueResult = readPropertyValue(reader, meta.type)
+    const valueResult = readPropertyValue(section, meta.type)
     if (!valueResult.ok) {
       return valueResult
     }
@@ -374,7 +377,7 @@ export function decodeProperties(
             "PROTOCOL_ERROR",
             `duplicate property id: ${String(id)}`,
             "§2.2.2.2",
-            reader.offset
+            section.offset
           )
         )
       }

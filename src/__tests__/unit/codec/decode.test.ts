@@ -1489,6 +1489,155 @@ describe("decodePacket", () => {
     })
   })
 
+  describe("declared bounds [§2.2.2.1, §4.13]", () => {
+    const ascii = (text: string): number[] => Array.from(new TextEncoder().encode(text))
+    const frame = (typeByte: number, body: number[]): Uint8Array =>
+      new Uint8Array([typeByte, body.length, ...body])
+    // Property Length 1, but the USER_PROPERTY it holds runs 6 bytes past it.
+    const overrun = [0x01, 0x26, 0x00, 0x01, 0x61, 0x00, 0x01, 0x62]
+    const connectHeader = [0x00, 0x04, ...ascii("MQTT"), 0x05]
+
+    const cases: readonly (readonly [string, Uint8Array])[] = [
+      ["CONNECT", frame(0x10, [...connectHeader, 0x02, 0x00, 0x3c, ...overrun, 0x00, 0x01, 0x63])],
+      [
+        "CONNECT will properties",
+        frame(0x10, [
+          ...connectHeader,
+          0x06,
+          0x00,
+          0x3c,
+          0x00,
+          0x00,
+          0x01,
+          0x63,
+          ...overrun,
+          0x00,
+          0x01,
+          0x74,
+          0x00,
+          0x00
+        ])
+      ],
+      ["CONNACK", frame(0x20, [0x00, 0x00, ...overrun])],
+      ["PUBLISH", frame(0x30, [0x00, 0x01, 0x74, ...overrun])],
+      ["PUBACK", frame(0x40, [0x00, 0x01, 0x00, ...overrun])],
+      ["PUBREC", frame(0x50, [0x00, 0x01, 0x00, ...overrun])],
+      ["PUBREL", frame(0x62, [0x00, 0x01, 0x00, ...overrun])],
+      ["PUBCOMP", frame(0x70, [0x00, 0x01, 0x00, ...overrun])],
+      ["SUBSCRIBE", frame(0x82, [0x00, 0x01, ...overrun, 0x00, 0x01, 0x74, 0x00])],
+      ["SUBACK", frame(0x90, [0x00, 0x01, ...overrun, 0x00])],
+      ["UNSUBSCRIBE", frame(0xa2, [0x00, 0x01, ...overrun, 0x00, 0x01, 0x74])],
+      ["UNSUBACK", frame(0xb0, [0x00, 0x01, ...overrun, 0x00])],
+      ["DISCONNECT", frame(0xe0, [0x00, ...overrun])],
+      ["AUTH", frame(0xf0, [0x00, ...overrun])]
+    ]
+
+    it.each(cases)("rejects a %s property that runs past its Property Length", (_, bytes) => {
+      const result = decodePacket(bytes, "5.0")
+
+      expect(result.ok).toBe(false)
+      if (!result.ok) {
+        expect(result.error.code).toBe("MALFORMED_PACKET")
+      }
+    })
+
+    it("rejects a PUBLISH whose property eats the payload", () => {
+      // Property Length 1 holding Content Type "hello".
+      const bytes = frame(0x30, [0x00, 0x01, 0x74, 0x01, 0x03, 0x00, 0x05, ...ascii("hello")])
+      const result = decodePacket(bytes, "5.0")
+
+      expect(result.ok).toBe(false)
+      if (!result.ok) {
+        expect(result.error.code).toBe("MALFORMED_PACKET")
+      }
+    })
+
+    it("rejects a CONNECT whose property eats the client id", () => {
+      // Property Length 1 holding a USER_PROPERTY; the client id bytes follow.
+      const bytes = frame(0x10, [
+        ...connectHeader,
+        0x02,
+        0x00,
+        0x3c,
+        0x01,
+        0x26,
+        0x00,
+        0x01,
+        0x61,
+        0x00,
+        0x01,
+        0x62,
+        0x00,
+        0x01,
+        0x63
+      ])
+      const result = decodePacket(bytes, "5.0")
+
+      expect(result.ok).toBe(false)
+      if (!result.ok) {
+        expect(result.error.code).toBe("MALFORMED_PACKET")
+      }
+    })
+
+    it("rejects a string that runs past the Remaining Length without reading the next packet", () => {
+      // The topic claims 3 bytes; only 1 is in this packet, then a valid PUBLISH follows.
+      const next = frame(0x30, [0x00, 0x01, 0x78, ...ascii("hi")])
+      const bytes = new Uint8Array([0x30, 0x03, 0x00, 0x03, 0x74, ...next])
+
+      const result = decodePacket(bytes, "3.1.1")
+      expect(result.ok).toBe(false)
+      if (!result.ok) {
+        expect(result.error.code).toBe("MALFORMED_PACKET")
+      }
+
+      const following = decodePacket(bytes, "3.1.1", 5)
+      expect(following.ok).toBe(true)
+      if (following.ok) {
+        expect((following.value.packet as PublishPacket).topic).toBe("x")
+        expect(following.value.bytesRead).toBe(next.length)
+      }
+    })
+
+    it("rejects binary data that runs past the Remaining Length", () => {
+      // Will payload claims 5 bytes; the packet ends after 1, then a valid PUBLISH follows.
+      const connect = frame(0x10, [
+        0x00,
+        0x04,
+        ...ascii("MQTT"),
+        0x04,
+        0x06,
+        0x00,
+        0x3c,
+        0x00,
+        0x01,
+        0x63,
+        0x00,
+        0x01,
+        0x74,
+        0x00,
+        0x05,
+        0x70
+      ])
+      const bytes = new Uint8Array([...connect, ...frame(0x30, [0x00, 0x01, 0x78, ...ascii("hi")])])
+      const result = decodePacket(bytes, "3.1.1")
+
+      expect(result.ok).toBe(false)
+      if (!result.ok) {
+        expect(result.error.code).toBe("MALFORMED_PACKET")
+      }
+    })
+
+    it("still reports a truncated top-level buffer as incomplete", () => {
+      const bytes = frame(0x30, [0x00, 0x01, 0x74, ...ascii("hi")])
+      const result = decodePacket(bytes.subarray(0, bytes.length - 1), "3.1.1")
+
+      expect(result.ok).toBe(false)
+      if (!result.ok) {
+        expect(result.error.code).toBe("INCOMPLETE")
+      }
+    })
+  })
+
   describe("edge cases", () => {
     it("decodes QoS 2 PUBLISH with DUP flag", () => {
       const original: PublishPacket = {
