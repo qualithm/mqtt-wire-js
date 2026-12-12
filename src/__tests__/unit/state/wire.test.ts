@@ -1,4 +1,4 @@
-import { describe, expect, it, type Mock, vi } from "vitest"
+import { afterEach, describe, expect, it, type Mock, vi } from "vitest"
 
 import { PacketType } from "../../../constants.js"
 import { decodePacket } from "../../../packets/decode.js"
@@ -3837,5 +3837,384 @@ describe("MqttWire decode limits", () => {
     expect((onError.mock.calls[0][0] as ProtocolError).reasonCode).toBe(0x97)
     expect(onDisconnect).toHaveBeenCalledTimes(1)
     expect(wire.isConnected).toBe(false)
+  })
+})
+
+describe("PINGREQ rate limit", () => {
+  const PINGREQ = encodePacket({ type: PacketType.PINGREQ }, "5.0")
+
+  /** One chunk holding `count` PINGREQs. */
+  function pings(count: number): Uint8Array {
+    const chunk = new Uint8Array(PINGREQ.length * count)
+    for (let i = 0; i < count; i++) {
+      chunk.set(PINGREQ, i * PINGREQ.length)
+    }
+    return chunk
+  }
+
+  /** The packet types in each `onSend` call, in order. */
+  function sentTypes(sent: Uint8Array[], version: "3.1.1" | "5.0" = "5.0"): number[] {
+    const types: number[] = []
+    for (const data of sent) {
+      let offset = 0
+      while (offset < data.length) {
+        const result = decodePacket(data, version, offset)
+        if (!result.ok) {
+          throw new Error(result.error.message)
+        }
+        types.push(result.value.packet.type)
+        offset += result.value.bytesRead
+      }
+    }
+    return types
+  }
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it("answers at most four PINGREQs per keepalive period by default", async () => {
+    const { wire, sentPackets } = createWire()
+    await connectClient(wire, { keepAlive: 60 })
+    sentPackets.length = 0
+
+    await wire.receive(pings(1000))
+
+    expect(sentTypes(sentPackets)).toEqual(Array(4).fill(PacketType.PINGRESP))
+    expect(wire.isConnected).toBe(true)
+  })
+
+  it("answers the configured number and drops the rest", async () => {
+    const { wire, sentPackets } = createWire({}, { maximumPingsPerKeepAlive: 2 })
+    await connectClient(wire, { keepAlive: 60 })
+    sentPackets.length = 0
+
+    await wire.receive(pings(1000))
+
+    expect(sentTypes(sentPackets)).toEqual([PacketType.PINGRESP, PacketType.PINGRESP])
+    expect(wire.isConnected).toBe(true)
+  })
+
+  it("ends a 5.0 session with DISCONNECT 0x97 when configured to", async () => {
+    const onDisconnect = vi.fn()
+    const onError = vi.fn()
+    const { wire, sentPackets } = createWire(
+      { onDisconnect, onError },
+      { maximumPingsPerKeepAlive: 4, pingLimitAction: "disconnect" }
+    )
+    await connectClient(wire, { keepAlive: 60 })
+    sentPackets.length = 0
+
+    await wire.receive(pings(1000))
+
+    expect(sentTypes(sentPackets)).toEqual([
+      ...Array<number>(4).fill(PacketType.PINGRESP),
+      PacketType.DISCONNECT
+    ])
+    const disconnect = decodePacket(sentPackets[4], "5.0")
+    expect(disconnect.ok && (disconnect.value.packet as DisconnectPacket).reasonCode).toBe(0x97)
+    expect((onError.mock.calls[0][0] as ProtocolError).reasonCode).toBe(0x97)
+    expect(onDisconnect).toHaveBeenCalledTimes(1)
+    expect(wire.isConnected).toBe(false)
+  })
+
+  it("closes a 3.1.1 session without a DISCONNECT when configured to", async () => {
+    const onDisconnect = vi.fn()
+    const { wire, sentPackets } = createWire(
+      { onDisconnect },
+      { maximumPingsPerKeepAlive: 1, pingLimitAction: "disconnect" }
+    )
+    await connectClient(wire, { protocolVersion: "3.1.1", keepAlive: 60 })
+    sentPackets.length = 0
+
+    await wire.receive(pings(3))
+
+    expect(sentTypes(sentPackets, "3.1.1")).toEqual([PacketType.PINGRESP])
+    expect(onDisconnect).toHaveBeenCalledTimes(1)
+    expect(wire.isConnected).toBe(false)
+  })
+
+  it("answers again once the keepalive period has passed", async () => {
+    vi.useFakeTimers()
+    const { wire, sentPackets } = createWire({}, { maximumPingsPerKeepAlive: 1 })
+    await connectClient(wire, { keepAlive: 10 })
+    sentPackets.length = 0
+
+    await wire.receive(pings(2))
+    vi.setSystemTime(Date.now() + 9_999)
+    await wire.receive(pings(1))
+    expect(sentTypes(sentPackets)).toEqual([PacketType.PINGRESP])
+
+    vi.setSystemTime(Date.now() + 1)
+    await wire.receive(pings(2))
+    expect(sentTypes(sentPackets)).toEqual([PacketType.PINGRESP, PacketType.PINGRESP])
+  })
+
+  it("counts over 60 seconds when keepalive is off", async () => {
+    vi.useFakeTimers()
+    const { wire, sentPackets } = createWire({}, { maximumPingsPerKeepAlive: 1 })
+    await connectClient(wire, { keepAlive: 0 })
+    sentPackets.length = 0
+
+    await wire.receive(pings(2))
+    vi.setSystemTime(Date.now() + 59_999)
+    await wire.receive(pings(1))
+    expect(sentTypes(sentPackets)).toEqual([PacketType.PINGRESP])
+
+    vi.setSystemTime(Date.now() + 1)
+    await wire.receive(pings(1))
+    expect(sentTypes(sentPackets)).toEqual([PacketType.PINGRESP, PacketType.PINGRESP])
+  })
+
+  it("starts a new count for the next session", async () => {
+    const { wire, sentPackets } = createWire({}, { maximumPingsPerKeepAlive: 1 })
+    await connectClient(wire, { keepAlive: 60 })
+    await wire.receive(pings(2))
+    wire.reset()
+    await connectClient(wire, { keepAlive: 60 })
+    sentPackets.length = 0
+
+    await wire.receive(pings(2))
+
+    expect(sentTypes(sentPackets)).toEqual([PacketType.PINGRESP])
+  })
+
+  it("answers every PINGREQ with Infinity", async () => {
+    const { wire, sentPackets } = createWire(
+      {},
+      { maximumPingsPerKeepAlive: Number.POSITIVE_INFINITY }
+    )
+    await connectClient(wire, { keepAlive: 60 })
+    sentPackets.length = 0
+
+    await wire.receive(pings(100))
+
+    expect(sentPackets).toHaveLength(100)
+  })
+
+  it.each([0, 1.5, -1, Number.NaN])("rejects maximumPingsPerKeepAlive %s", (value) => {
+    expect(() => createWire({}, { maximumPingsPerKeepAlive: value })).toThrow(RangeError)
+  })
+
+  it("rejects an unknown pingLimitAction", () => {
+    expect(() => createWire({}, { pingLimitAction: "ignore" as unknown as "drop" })).toThrow(
+      RangeError
+    )
+  })
+})
+
+describe("batchReplies", () => {
+  const unlimited = { maximumPingsPerKeepAlive: Number.POSITIVE_INFINITY }
+
+  function chunk(
+    packets: Parameters<typeof encodePacket>[0][],
+    version: "3.1.1" | "5.0" = "5.0"
+  ): Uint8Array {
+    const encoded = packets.map((packet) => encodePacket(packet, version))
+    const out = new Uint8Array(encoded.reduce((sum, part) => sum + part.length, 0))
+    let offset = 0
+    for (const part of encoded) {
+      out.set(part, offset)
+      offset += part.length
+    }
+    return out
+  }
+
+  function decodeAll(data: Uint8Array): Parameters<typeof encodePacket>[0][] {
+    const packets: Parameters<typeof encodePacket>[0][] = []
+    let offset = 0
+    while (offset < data.length) {
+      const result = decodePacket(data, "5.0", offset)
+      if (!result.ok) {
+        throw new Error(result.error.message)
+      }
+      packets.push(result.value.packet)
+      offset += result.value.bytesRead
+    }
+    return packets
+  }
+
+  const publish = (packetId: number): PublishPacket => ({
+    type: PacketType.PUBLISH,
+    topic: "t",
+    payload: new Uint8Array([1]),
+    qos: 1,
+    retain: false,
+    dup: false,
+    packetId
+  })
+
+  it("sends the replies to one chunk in a single onSend call, in order", async () => {
+    const { wire, onSend, sentPackets } = createWire({}, { ...unlimited, batchReplies: true })
+    await connectClient(wire)
+    onSend.mockClear()
+    sentPackets.length = 0
+
+    await wire.receive(
+      chunk([{ type: PacketType.PINGREQ }, publish(1), { type: PacketType.PINGREQ }, publish(2)])
+    )
+
+    expect(onSend).toHaveBeenCalledTimes(1)
+    const replies = decodeAll(sentPackets[0])
+    expect(replies.map((packet) => packet.type)).toEqual([
+      PacketType.PINGRESP,
+      PacketType.PUBACK,
+      PacketType.PINGRESP,
+      PacketType.PUBACK
+    ])
+    expect(replies.map((packet) => ("packetId" in packet ? packet.packetId : undefined))).toEqual([
+      undefined,
+      1,
+      undefined,
+      2
+    ])
+  })
+
+  it("sends one onSend call per reply when off", async () => {
+    const { wire, onSend } = createWire({}, unlimited)
+    await connectClient(wire)
+    onSend.mockClear()
+
+    await wire.receive(chunk([{ type: PacketType.PINGREQ }, { type: PacketType.PINGREQ }]))
+
+    expect(onSend).toHaveBeenCalledTimes(2)
+  })
+
+  it("sends nothing for a chunk that needs no reply", async () => {
+    const { wire, onSend } = createWire({}, { batchReplies: true })
+    await connectClient(wire)
+    onSend.mockClear()
+
+    await wire.receive(chunk([{ ...publish(0), qos: 0, packetId: undefined }]))
+
+    expect(onSend).not.toHaveBeenCalled()
+  })
+
+  it("sends the CONNACK before the replies batched after it", async () => {
+    const { wire, onSend, sentPackets } = createWire({}, { ...unlimited, batchReplies: true })
+
+    await wire.receive(
+      chunk([
+        {
+          type: PacketType.CONNECT,
+          protocolVersion: "5.0",
+          clientId: "c",
+          cleanStart: true,
+          keepAlive: 60
+        },
+        { type: PacketType.PINGREQ },
+        { type: PacketType.PINGREQ }
+      ])
+    )
+
+    expect(onSend).toHaveBeenCalledTimes(2)
+    expect(decodeAll(sentPackets[0]).map((packet) => packet.type)).toEqual([PacketType.CONNACK])
+    expect(decodeAll(sentPackets[1]).map((packet) => packet.type)).toEqual([
+      PacketType.PINGRESP,
+      PacketType.PINGRESP
+    ])
+  })
+
+  it("sends the batched replies before onDisconnect when the client disconnects", async () => {
+    const order: string[] = []
+    const onDisconnect = vi.fn(() => {
+      order.push("disconnect")
+    })
+    let connected = false
+    const onSend = async (): Promise<void> => {
+      if (connected) {
+        order.push("send")
+      }
+      return Promise.resolve()
+    }
+    const { wire } = createWire({ onDisconnect, onSend }, { ...unlimited, batchReplies: true })
+    await connectClient(wire)
+    connected = true
+
+    await wire.receive(
+      chunk([{ type: PacketType.PINGREQ }, { type: PacketType.DISCONNECT, reasonCode: 0x00 }])
+    )
+
+    expect(order).toEqual(["send", "disconnect"])
+  })
+
+  it("sends the batched replies with the DISCONNECT that a protocol error ends the session with", async () => {
+    const { wire, onSend, sentPackets } = createWire({}, { ...unlimited, batchReplies: true })
+    await connectClient(wire)
+    onSend.mockClear()
+    sentPackets.length = 0
+
+    await wire.receive(
+      chunk([
+        { type: PacketType.PINGREQ },
+        { type: PacketType.PINGRESP } // server-to-client only: a protocol error
+      ])
+    )
+
+    expect(onSend).toHaveBeenCalledTimes(1)
+    expect(decodeAll(sentPackets[0]).map((packet) => packet.type)).toEqual([
+      PacketType.PINGRESP,
+      PacketType.DISCONNECT
+    ])
+  })
+
+  it("sends the batched replies before closing a 3.1.1 session on a protocol error", async () => {
+    const { wire, onSend, sentPackets } = createWire({}, { ...unlimited, batchReplies: true })
+    await connectClient(wire, { protocolVersion: "3.1.1" })
+    onSend.mockClear()
+    sentPackets.length = 0
+
+    await wire.receive(
+      chunk([{ type: PacketType.PINGREQ }, { type: PacketType.PINGRESP }], "3.1.1")
+    )
+
+    expect(onSend).toHaveBeenCalledTimes(1)
+    expect(wire.isConnected).toBe(false)
+  })
+
+  it("ends the session when sending the batch fails", async () => {
+    const onError = vi.fn()
+    const onDisconnect = vi.fn()
+    const { wire, onSend } = createWire(
+      { onError, onDisconnect },
+      { ...unlimited, batchReplies: true }
+    )
+    await connectClient(wire)
+    const failure = new Error("socket closed")
+    onSend.mockClear()
+    onSend.mockRejectedValue(failure)
+
+    await wire.receive(chunk([{ type: PacketType.PINGREQ }, { type: PacketType.PINGREQ }]))
+
+    expect(onSend).toHaveBeenCalledTimes(1)
+    expect(onError).toHaveBeenCalledWith(failure)
+    expect(onDisconnect).toHaveBeenCalledTimes(1)
+    expect(wire.isConnected).toBe(false)
+  })
+
+  it("drops the batch of a session that reset() ended", async () => {
+    let release: () => void = () => undefined
+    const onPublish = vi.fn(
+      async () =>
+        new Promise<void>((resolve) => {
+          release = resolve
+        })
+    )
+    const { wire, onSend } = createWire(
+      { onPublish },
+      { ...unlimited, batchReplies: true, pubackAfterDelivery: true }
+    )
+    await connectClient(wire)
+    onSend.mockClear()
+
+    const receiving = wire.receive(chunk([{ type: PacketType.PINGREQ }, publish(1)]))
+    await vi.waitFor(() => {
+      expect(onPublish).toHaveBeenCalled()
+    })
+    wire.reset()
+    release()
+    await receiving
+
+    expect(onSend).not.toHaveBeenCalled()
   })
 })
