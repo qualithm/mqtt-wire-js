@@ -18,6 +18,10 @@ import { decodeVariableByteInteger } from "./varint.js"
  * various data types. All read operations return DecodeResult to handle
  * errors without exceptions.
  *
+ * A read that runs past the end of the whole buffer is `INCOMPLETE`: more
+ * bytes may still arrive. A read that runs past the end of a sub-reader is
+ * `MALFORMED_PACKET`: the field overran the length that bounds it.
+ *
  * @example
  * ```ts
  * const reader = new BinaryReader(buffer)
@@ -35,18 +39,48 @@ export class BinaryReader {
   private readonly buffer: Uint8Array
   private position: number
   private readonly end: number
+  private readonly bounded: boolean
 
   /**
    * Creates a new binary reader.
    *
    * @param buffer - The buffer to read from
    * @param offset - Starting offset (default: 0)
-   * @param length - Length to read (default: rest of buffer)
+   * @param length - Length to read; a read past it is `MALFORMED_PACKET`
+   *   (default: rest of buffer, where a read past it is `INCOMPLETE`)
    */
   constructor(buffer: Uint8Array, offset = 0, length?: number) {
     this.buffer = buffer
     this.position = offset
     this.end = length !== undefined ? offset + length : buffer.length
+    this.bounded = length !== undefined
+  }
+
+  /**
+   * The error for a read that would cross `end`.
+   */
+  private overrun(message: string, specRef?: string): DecodeResult<never> {
+    return err(
+      decodeError(this.bounded ? "MALFORMED_PACKET" : "INCOMPLETE", message, specRef, this.position)
+    )
+  }
+
+  /**
+   * Restates an `INCOMPLETE` from a helper given the bounded buffer as an
+   * overrun of this reader.
+   */
+  private bound<T>(result: DecodeResult<T>): DecodeResult<T> {
+    if (!result.ok && result.error.code === "INCOMPLETE") {
+      return this.overrun(result.error.message, result.error.specRef)
+    }
+    return result
+  }
+
+  /**
+   * The buffer cut at `end`, for helpers that read to the buffer's end.
+   */
+  private get view(): Uint8Array {
+    return this.bounded ? this.buffer.subarray(0, this.end) : this.buffer
   }
 
   /**
@@ -82,7 +116,7 @@ export class BinaryReader {
    */
   readUint8(): DecodeResult<number> {
     if (!this.hasRemaining(1)) {
-      return err(decodeError("INCOMPLETE", "not enough bytes for uint8", undefined, this.position))
+      return this.overrun("not enough bytes for uint8")
     }
 
     const value = this.buffer[this.position]
@@ -95,7 +129,7 @@ export class BinaryReader {
    */
   readUint16(): DecodeResult<number> {
     if (!this.hasRemaining(2)) {
-      return err(decodeError("INCOMPLETE", "not enough bytes for uint16", undefined, this.position))
+      return this.overrun("not enough bytes for uint16")
     }
 
     const value = (this.buffer[this.position] << 8) | this.buffer[this.position + 1]
@@ -108,7 +142,7 @@ export class BinaryReader {
    */
   readUint32(): DecodeResult<number> {
     if (!this.hasRemaining(4)) {
-      return err(decodeError("INCOMPLETE", "not enough bytes for uint32", undefined, this.position))
+      return this.overrun("not enough bytes for uint32")
     }
 
     const value =
@@ -128,9 +162,9 @@ export class BinaryReader {
    * @see MQTT 5.0 §1.5.5
    */
   readVariableByteInteger(): DecodeResult<number> {
-    const result = decodeVariableByteInteger(this.buffer, this.position)
+    const result = decodeVariableByteInteger(this.view, this.position)
     if (!result.ok) {
-      return result
+      return this.bound(result)
     }
 
     this.position += result.value.bytesRead
@@ -145,14 +179,7 @@ export class BinaryReader {
    */
   readBytes(count: number): DecodeResult<Uint8Array> {
     if (!this.hasRemaining(count)) {
-      return err(
-        decodeError(
-          "INCOMPLETE",
-          `not enough bytes: need ${String(count)}`,
-          undefined,
-          this.position
-        )
-      )
+      return this.overrun(`not enough bytes: need ${String(count)}`)
     }
 
     // Return a copy to avoid aliasing issues
@@ -183,14 +210,7 @@ export class BinaryReader {
    */
   readBytesView(count: number): DecodeResult<Uint8Array> {
     if (!this.hasRemaining(count)) {
-      return err(
-        decodeError(
-          "INCOMPLETE",
-          `not enough bytes: need ${String(count)}`,
-          undefined,
-          this.position
-        )
-      )
+      return this.overrun(`not enough bytes: need ${String(count)}`)
     }
 
     const view = this.buffer.subarray(this.position, this.position + count)
@@ -204,9 +224,9 @@ export class BinaryReader {
    * @see MQTT 5.0 §1.5.4
    */
   readMqttString(): DecodeResult<string> {
-    const result = decodeMqttString(this.buffer, this.position)
+    const result = decodeMqttString(this.view, this.position)
     if (!result.ok) {
-      return result
+      return this.bound(result)
     }
 
     this.position += result.value.bytesRead
@@ -243,9 +263,9 @@ export class BinaryReader {
    * Reads binary data with MQTT length prefix.
    */
   readMqttBinary(): DecodeResult<Uint8Array> {
-    const result = decodeMqttBinary(this.buffer, this.position)
+    const result = decodeMqttBinary(this.view, this.position)
     if (!result.ok) {
-      return result
+      return this.bound(result)
     }
 
     this.position += result.value.bytesRead
@@ -257,9 +277,7 @@ export class BinaryReader {
    */
   skip(count: number): DecodeResult<void> {
     if (!this.hasRemaining(count)) {
-      return err(
-        decodeError("INCOMPLETE", `cannot skip ${String(count)} bytes`, undefined, this.position)
-      )
+      return this.overrun(`cannot skip ${String(count)} bytes`)
     }
 
     this.position += count
@@ -271,7 +289,7 @@ export class BinaryReader {
    */
   peek(): DecodeResult<number> {
     if (!this.hasRemaining(1)) {
-      return err(decodeError("INCOMPLETE", "no bytes to peek", undefined, this.position))
+      return this.overrun("no bytes to peek")
     }
 
     return ok(this.buffer[this.position])
@@ -287,14 +305,7 @@ export class BinaryReader {
    */
   subReader(length: number): DecodeResult<BinaryReader> {
     if (!this.hasRemaining(length)) {
-      return err(
-        decodeError(
-          "INCOMPLETE",
-          `not enough bytes for sub-reader: need ${String(length)}`,
-          undefined,
-          this.position
-        )
-      )
+      return this.overrun(`not enough bytes for sub-reader: need ${String(length)}`)
     }
 
     const reader = new BinaryReader(this.buffer, this.position, length)

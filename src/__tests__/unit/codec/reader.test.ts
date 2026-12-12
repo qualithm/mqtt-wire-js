@@ -443,6 +443,104 @@ describe("BinaryReader", () => {
     })
   })
 
+  describe("sub-reader bounds", () => {
+    // A 2-byte sub-reader over a buffer that continues past it.
+    const bounded = (bytes: number[]): BinaryReader => {
+      const sub = new BinaryReader(new Uint8Array(bytes)).subReader(2)
+      if (!sub.ok) {
+        throw new Error("sub-reader setup failed")
+      }
+      return sub.value
+    }
+
+    it("refuses a string that crosses the sub-reader end", () => {
+      const result = bounded([0x00, 0x02, 0x61, 0x62]).readMqttString()
+
+      expect(result.ok).toBe(false)
+      if (!result.ok) {
+        expect(result.error.code).toBe("MALFORMED_PACKET")
+      }
+    })
+
+    it("refuses binary data that crosses the sub-reader end", () => {
+      const result = bounded([0x00, 0x02, 0x61, 0x62]).readMqttBinary()
+
+      expect(result.ok).toBe(false)
+      if (!result.ok) {
+        expect(result.error.code).toBe("MALFORMED_PACKET")
+      }
+    })
+
+    it("refuses a variable byte integer that crosses the sub-reader end", () => {
+      const result = bounded([0x80, 0x80, 0x01]).readVariableByteInteger()
+
+      expect(result.ok).toBe(false)
+      if (!result.ok) {
+        expect(result.error.code).toBe("MALFORMED_PACKET")
+      }
+    })
+
+    it("refuses fixed-width reads that cross the sub-reader end", () => {
+      const reader = bounded([0x01, 0x02, 0x03, 0x04, 0x05])
+
+      for (const result of [
+        reader.readUint32(),
+        reader.readBytes(3),
+        reader.readBytesView(3),
+        reader.skip(3),
+        reader.subReader(3)
+      ]) {
+        expect(result.ok).toBe(false)
+        if (!result.ok) {
+          expect(result.error.code).toBe("MALFORMED_PACKET")
+        }
+      }
+    })
+
+    it("refuses single-byte reads at the sub-reader end", () => {
+      const reader = bounded([0x00, 0x00, 0x01])
+      reader.readUint16()
+
+      for (const result of [reader.readUint8(), reader.readUint16(), reader.peek()]) {
+        expect(result.ok).toBe(false)
+        if (!result.ok) {
+          expect(result.error.code).toBe("MALFORMED_PACKET")
+        }
+      }
+    })
+
+    it("reads a string that ends exactly at the sub-reader end", () => {
+      const sub = new BinaryReader(new Uint8Array([0x00, 0x01, 0x61, 0x62])).subReader(3)
+      expect(sub.ok).toBe(true)
+      if (!sub.ok) {
+        return
+      }
+
+      const result = sub.value.readMqttString()
+      expect(result.ok).toBe(true)
+      if (result.ok) {
+        expect(result.value).toBe("a")
+      }
+      expect(sub.value.isAtEnd).toBe(true)
+    })
+
+    it("still reports a short top-level buffer as incomplete", () => {
+      const reader = new BinaryReader(new Uint8Array([0x00, 0x02, 0x61]))
+
+      for (const result of [reader.readMqttString(), reader.readMqttBinary()]) {
+        expect(result.ok).toBe(false)
+        if (!result.ok) {
+          expect(result.error.code).toBe("INCOMPLETE")
+        }
+      }
+      const varint = new BinaryReader(new Uint8Array([0x80])).readVariableByteInteger()
+      expect(varint.ok).toBe(false)
+      if (!varint.ok) {
+        expect(varint.error.code).toBe("INCOMPLETE")
+      }
+    })
+  })
+
   describe("hasRemaining", () => {
     it("returns true when enough bytes available", () => {
       const reader = new BinaryReader(new Uint8Array([0x01, 0x02, 0x03]))
