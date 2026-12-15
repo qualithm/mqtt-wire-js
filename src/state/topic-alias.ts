@@ -220,31 +220,41 @@ export class TopicAliasManager {
    * @returns Object with alias and whether topic should be sent
    */
   getOrAssignOutbound(topic: string): OutboundAliasResult | undefined {
+    const result = this.peekOutbound(topic)
+    if (result?.sendTopic === true) {
+      this.nextOutboundAlias++
+      this.outbound.set(result.alias, topic)
+      this.topicToOutboundAlias.set(topic, result.alias)
+    }
+    return result
+  }
+
+  /**
+   * The alias `getOrAssignOutbound` would return for a topic, without
+   * assigning one.
+   *
+   * @param topic - Topic to look up
+   * @returns Object with alias and whether topic should be sent, or undefined
+   *   when aliases are disabled or all slots are used
+   */
+  peekOutbound(topic: string): OutboundAliasResult | undefined {
     const maximum = this.outbound.getMaximum()
     if (maximum === 0) {
       return undefined
     }
 
-    // Check if topic already has an alias
     const existing = this.topicToOutboundAlias.get(topic)
     if (existing !== undefined) {
-      // Alias exists, don't need to send topic
       return { alias: existing, sendTopic: false }
     }
 
-    // Check if we have available slots
     if (this.nextOutboundAlias > maximum) {
       // All slots used, could implement LRU eviction here
       return undefined
     }
 
-    // Assign new alias
-    const alias = this.nextOutboundAlias++
-    this.outbound.set(alias, topic)
-    this.topicToOutboundAlias.set(topic, alias)
-
     // First use: must send topic with alias
-    return { alias, sendTopic: true }
+    return { alias: this.nextOutboundAlias, sendTopic: true }
   }
 
   /**
