@@ -22,7 +22,14 @@ import {
   type OnPublishHook
 } from "../../../state/types.js"
 import type { QoS, ReasonCode } from "../../../types.js"
-import { ConnectTimeoutError, MqttWire, ProtocolError, StateError } from "../../../wire.js"
+import {
+  ConnectTimeoutError,
+  MqttWire,
+  PacketTooLargeError,
+  ProtocolError,
+  ReceiveMaximumExceededError,
+  StateError
+} from "../../../wire.js"
 
 /**
  * Helper to create MqttWire with mock hooks.
@@ -4216,5 +4223,195 @@ describe("batchReplies", () => {
     await receiving
 
     expect(onSend).not.toHaveBeenCalled()
+  })
+})
+
+describe("MqttWire client limits from CONNECT", () => {
+  const payload = new Uint8Array([1, 2, 3])
+
+  function sentTypes(sentPackets: Uint8Array[]): number[] {
+    return sentPackets.map((data) => decodeSent(data).type)
+  }
+
+  it("refuses a QoS 1 publish past the client's receive maximum until a PUBACK frees a slot", async () => {
+    const { wire, onSend } = createWire()
+    await connectClient(wire, { properties: { receiveMaximum: 2 } })
+    expect(wire.receiveMaximum).toBe(2)
+
+    expect(await wire.publish("t", payload, { qos: 1 })).toBe(1)
+    expect(await wire.publish("t", payload, { qos: 1 })).toBe(2)
+    const sends = onSend.mock.calls.length
+
+    const refused = wire.publish("t", payload, { qos: 1 })
+    await expect(refused).rejects.toBeInstanceOf(ReceiveMaximumExceededError)
+    await expect(refused).rejects.toMatchObject({ limit: 2 })
+    expect(onSend.mock.calls.length).toBe(sends)
+
+    await receivePacket(wire, { type: PacketType.PUBACK, packetId: 1 })
+    // Ids are allocated in sequence: 3 shows the refused publish took none.
+    expect(await wire.publish("t", payload, { qos: 1 })).toBe(3)
+  })
+
+  it("refuses a QoS 2 publish past the client's receive maximum until PUBCOMP frees a slot", async () => {
+    const { wire, onSend } = createWire()
+    await connectClient(wire, { properties: { receiveMaximum: 2 } })
+
+    expect(await wire.publish("t", payload, { qos: 2 })).toBe(1)
+    expect(await wire.publish("t", payload, { qos: 2 })).toBe(2)
+    const sends = onSend.mock.calls.length
+
+    await expect(wire.publish("t", payload, { qos: 2 })).rejects.toBeInstanceOf(
+      ReceiveMaximumExceededError
+    )
+    expect(onSend.mock.calls.length).toBe(sends)
+
+    // PUBREC alone keeps the slot held.
+    await receivePacket(wire, { type: PacketType.PUBREC, packetId: 1 })
+    await expect(wire.publish("t", payload, { qos: 2 })).rejects.toBeInstanceOf(
+      ReceiveMaximumExceededError
+    )
+
+    await receivePacket(wire, { type: PacketType.PUBCOMP, packetId: 1 })
+    // Ids are allocated in sequence: 3 shows the refused publishes took none.
+    expect(await wire.publish("t", payload, { qos: 2 })).toBe(3)
+  })
+
+  it("does not count QoS 0 publishes against the client's receive maximum", async () => {
+    const { wire } = createWire()
+    await connectClient(wire, { properties: { receiveMaximum: 1 } })
+
+    await wire.publish("t", payload, { qos: 1 })
+    await expect(wire.publish("t", payload)).resolves.toBeUndefined()
+  })
+
+  it("throws PacketTooLargeError for a publish over the client's maximum packet size", async () => {
+    const { wire, onSend, sentPackets } = createWire()
+    await connectClient(wire, { properties: { maximumPacketSize: 64, topicAliasMaximum: 5 } })
+    const sends = onSend.mock.calls.length
+
+    const refused = wire.publish("big", new Uint8Array(1000), { qos: 1 })
+    await expect(refused).rejects.toBeInstanceOf(PacketTooLargeError)
+    await expect(refused).rejects.toMatchObject({ limit: 64 })
+    expect(onSend.mock.calls.length).toBe(sends)
+
+    // No packet id and no topic alias was used by the refused publish.
+    expect(await wire.publish("big", payload, { qos: 1 })).toBe(1)
+    const sent = decodePacket(sentPackets[sentPackets.length - 1], "5.0")
+    expect(sent.ok && sent.value.packet).toMatchObject({
+      type: PacketType.PUBLISH,
+      topic: "big",
+      properties: { topicAlias: 1 }
+    })
+  })
+
+  it("refuses an oversize QoS 0 publish and sends one that fits", async () => {
+    const { wire, onSend } = createWire()
+    await connectClient(wire, { properties: { maximumPacketSize: 64 } })
+    const sends = onSend.mock.calls.length
+
+    await expect(wire.publish("t", new Uint8Array(64))).rejects.toThrow(PacketTooLargeError)
+    expect(onSend.mock.calls.length).toBe(sends)
+
+    await wire.publish("t", new Uint8Array(32))
+    expect(onSend.mock.calls.length).toBe(sends + 1)
+  })
+
+  it("drops reason string and user properties from an ack over the client's maximum packet size", async () => {
+    const onSubscribe = vi.fn(
+      (packet: SubscribePacket): SubackPacket => ({
+        type: PacketType.SUBACK,
+        packetId: packet.packetId,
+        reasonCodes: [0x00],
+        properties: {
+          reasonString: "x".repeat(100),
+          userProperties: [["k", "v".repeat(100)]]
+        }
+      })
+    )
+    const { wire, sentPackets } = createWire({ onSubscribe })
+    await connectClient(wire, { properties: { maximumPacketSize: 64 } })
+
+    await receivePacket(wire, {
+      type: PacketType.SUBSCRIBE,
+      packetId: 7,
+      subscriptions: [{ topicFilter: "a/#", options: { qos: 0 } }]
+    })
+
+    const sent = decodePacket(sentPackets[sentPackets.length - 1], "5.0")
+    expect(sent.ok && sent.value.packet).toMatchObject({
+      type: PacketType.SUBACK,
+      packetId: 7,
+      reasonCodes: [0x00]
+    })
+    const props = sent.ok ? (sent.value.packet as SubackPacket).properties : undefined
+    expect(props?.reasonString).toBeUndefined()
+    expect(props?.userProperties).toBeUndefined()
+    expect(wire.isConnected).toBe(true)
+  })
+
+  it.each([
+    ["no properties", undefined],
+    ["properties without diagnostics", {}],
+    ["a reason string", { reasonString: "refused" }]
+  ])(
+    "ends the session when an ack with %s still exceeds the client's maximum packet size",
+    async (_name, properties) => {
+      const onError = vi.fn()
+      const onSubscribe = vi.fn(
+        (packet: SubscribePacket): SubackPacket => ({
+          type: PacketType.SUBACK,
+          packetId: packet.packetId,
+          reasonCodes: Array.from({ length: 80 }, () => 0x00),
+          properties
+        })
+      )
+      const { wire, sentPackets } = createWire({ onSubscribe, onError })
+      await connectClient(wire, { properties: { maximumPacketSize: 64 } })
+
+      await receivePacket(wire, {
+        type: PacketType.SUBSCRIBE,
+        packetId: 7,
+        subscriptions: Array.from({ length: 80 }, (_, i) => ({
+          topicFilter: `t/${String(i)}`,
+          options: { qos: 0 }
+        }))
+      })
+
+      expect(onError).toHaveBeenCalledWith(expect.any(PacketTooLargeError))
+      expect(sentTypes(sentPackets)).not.toContain(PacketType.SUBACK)
+      expect(wire.isConnected).toBe(false)
+    }
+  )
+
+  it("sends a packet without diagnostics untouched when it fits", async () => {
+    const { wire, sentPackets } = createWire()
+    await connectClient(wire, { properties: { maximumPacketSize: 64 } })
+
+    await receivePacket(wire, { type: PacketType.PINGREQ })
+    expect(sentTypes(sentPackets)).toContain(PacketType.PINGRESP)
+  })
+
+  it("falls back to the default limits after reset() and a CONNECT without them", async () => {
+    const { wire } = createWire()
+    await connectClient(wire, { properties: { receiveMaximum: 1, maximumPacketSize: 64 } })
+    await wire.publish("t", payload, { qos: 1 })
+
+    wire.reset()
+    await connectClient(wire)
+
+    expect(wire.receiveMaximum).toBe(65535)
+    expect(wire.maximumPacketSize).toBe(268435455)
+    expect(await wire.publish("t", payload, { qos: 1 })).toBe(1)
+    expect(await wire.publish("t", payload, { qos: 1 })).toBe(2)
+    await expect(wire.publish("t", new Uint8Array(1000), { qos: 1 })).resolves.toBe(3)
+  })
+
+  it("applies the default limits on MQTT 3.1.1, which has no CONNECT properties", async () => {
+    const { wire } = createWire()
+    await connectClient(wire, { protocolVersion: "3.1.1" })
+
+    expect(wire.receiveMaximum).toBe(65535)
+    expect(wire.maximumPacketSize).toBe(268435455)
+    await expect(wire.publish("t", new Uint8Array(1000), { qos: 1 })).resolves.toBe(1)
   })
 })

@@ -59,7 +59,7 @@ export class QoSFlowTracker {
   /** Inbound QoS 2 flows awaiting PUBREL */
   private readonly inbound = new Map<number, QoS2InboundFlow>()
   /** Maximum concurrent outbound flows */
-  private readonly receiveMaximum: number
+  private receiveMaximum: number
 
   /**
    * Create a QoS flow tracker.
@@ -67,7 +67,28 @@ export class QoSFlowTracker {
    * @param receiveMaximum - Maximum concurrent outbound QoS > 0 messages
    */
   constructor(receiveMaximum = 65535) {
-    this.receiveMaximum = Math.max(1, Math.min(65535, receiveMaximum))
+    this.receiveMaximum = QoSFlowTracker.clampReceiveMaximum(receiveMaximum)
+  }
+
+  private static clampReceiveMaximum(value: number): number {
+    return Math.max(1, Math.min(65535, value))
+  }
+
+  /**
+   * The most outbound QoS > 0 messages that may await acknowledgement at once.
+   */
+  get outboundLimit(): number {
+    return this.receiveMaximum
+  }
+
+  /**
+   * Set the outbound limit, such as the peer's Receive Maximum from CONNECT.
+   * Flows already in flight are kept.
+   *
+   * @param receiveMaximum - Maximum concurrent outbound QoS > 0 messages, clamped to 1-65535
+   */
+  setReceiveMaximum(receiveMaximum: number): void {
+    this.receiveMaximum = QoSFlowTracker.clampReceiveMaximum(receiveMaximum)
   }
 
   // ---------------------------------------------------------------------------

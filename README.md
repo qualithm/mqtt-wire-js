@@ -271,11 +271,19 @@ client DISCONNECT (passed as the first argument), a refused CONNECT, a protocol 
 keepalive timeout, a hook that threw (the error as the second argument), or your own `disconnect()`
 or `reset()`. It runs after the last bytes the wire sends.
 
+The wire keeps to the limits an MQTT 5.0 client sets in CONNECT. `publish()` sends nothing and
+throws `ReceiveMaximumExceededError` at QoS 1 or 2 while the client holds its Receive Maximum of
+unacknowledged messages, or `PacketTooLargeError` when the PUBLISH is over its Maximum Packet Size.
+Any other packet over that size drops its Reason String and User Properties; one that still doesn't
+fit ends the session like a hook error, with `PacketTooLargeError`.
+
 ```ts
 import {
   decodeVariableByteInteger,
   MqttWire,
+  PacketTooLargeError,
   ProtocolError,
+  ReceiveMaximumExceededError,
   StateError,
   type DecodeResult,
   type VarintDecodeValue
@@ -318,12 +326,19 @@ socket.on("data", (chunk: Buffer) => {
   })
 })
 
-// StateError is thrown by outbound methods when called in the wrong state
+// publish() throws StateError when called in the wrong state, and sends
+// nothing when the message breaks a limit the client set in CONNECT
 try {
-  await wire.publish("topic", payload)
+  await wire.publish("topic", payload, { qos: 1 })
 } catch (error) {
   if (error instanceof StateError) {
     console.error(`state error: ${error.message}`, { state: error.state })
+  } else if (error instanceof ReceiveMaximumExceededError) {
+    // The client holds its Receive Maximum of unacknowledged QoS 1 and 2
+    // messages; retry after a PUBACK or PUBCOMP frees a slot
+  } else if (error instanceof PacketTooLargeError) {
+    // The encoded PUBLISH is over the client's Maximum Packet Size
+    console.error(error.message, { size: error.size, limit: error.limit })
   }
 }
 
