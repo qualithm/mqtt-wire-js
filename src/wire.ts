@@ -102,6 +102,50 @@ export class ConnectTimeoutError extends ProtocolError {
 }
 
 /**
+ * Error thrown when a packet for the client would exceed the Maximum Packet
+ * Size it sent in CONNECT. Nothing is sent [MQTT-3.1.2-24].
+ */
+export class PacketTooLargeError extends Error {
+  /** The encoded size of the packet, in bytes. */
+  readonly size: number
+
+  /** The client's Maximum Packet Size, in bytes. */
+  readonly limit: number
+
+  constructor(size: number, limit: number) {
+    super(
+      `packet of ${String(size)} bytes exceeds the client maximum packet size of ${String(limit)}`
+    )
+    this.name = "PacketTooLargeError"
+    this.size = size
+    this.limit = limit
+  }
+}
+
+/**
+ * Error thrown by `publish()` when the client already holds as many
+ * unacknowledged QoS 1 and 2 messages as the Receive Maximum it sent in
+ * CONNECT [MQTT-3.3.4-9]. Nothing is sent; retry once an acknowledgement frees
+ * a slot.
+ */
+export class ReceiveMaximumExceededError extends Error {
+  /** The client's Receive Maximum. */
+  readonly limit: number
+
+  constructor(limit: number) {
+    super(`client receive maximum of ${String(limit)} unacknowledged messages reached`)
+    this.name = "ReceiveMaximumExceededError"
+    this.limit = limit
+  }
+}
+
+/** Client Receive Maximum when CONNECT doesn't set one. */
+const DEFAULT_CLIENT_RECEIVE_MAXIMUM = 65535
+
+/** Client Maximum Packet Size when CONNECT doesn't set one: the protocol's own limit. */
+const DEFAULT_CLIENT_MAXIMUM_PACKET_SIZE = 268435455
+
+/**
  * Error thrown for invalid state transitions.
  */
 export class StateError extends Error {
@@ -170,6 +214,32 @@ function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
     offset += part.length
   }
   return joined
+}
+
+/**
+ * `packet` without its Reason String and User Properties, or undefined when it
+ * has none to drop or is a PUBLISH, whose properties belong to the message.
+ */
+function withoutDiagnostics(packet: MqttPacket): MqttPacket | undefined {
+  if (packet.type === PacketType.PUBLISH || !("properties" in packet)) {
+    return undefined
+  }
+  const { properties } = packet
+  if (
+    properties === undefined ||
+    !("reasonString" in properties || "userProperties" in properties)
+  ) {
+    return undefined
+  }
+  const {
+    reasonString: _reason,
+    userProperties: _user,
+    ...rest
+  } = properties as {
+    reasonString?: unknown
+    userProperties?: unknown
+  }
+  return { ...packet, properties: rest }
 }
 
 /** Let a timer not keep the process alive, where the runtime supports it. */
@@ -299,8 +369,8 @@ export class MqttWire {
   private _clientId: string | null = null
 
   // Client-provided values from CONNECT
-  private clientReceiveMaximum = 65535
-  private clientMaximumPacketSize = 268435455
+  private clientReceiveMaximum = DEFAULT_CLIENT_RECEIVE_MAXIMUM
+  private clientMaximumPacketSize = DEFAULT_CLIENT_MAXIMUM_PACKET_SIZE
   private clientTopicAliasMaximum = 0
 
   /**
@@ -322,7 +392,7 @@ export class MqttWire {
       maximumPropertyBytes: this.options.maximumPropertyBytes,
       maximumSubscriptionsPerPacket: this.options.maximumSubscriptionsPerPacket
     }
-    this.qosFlows = new QoSFlowTracker(65535) // Will be reconfigured on CONNECT
+    this.qosFlows = new QoSFlowTracker(DEFAULT_CLIENT_RECEIVE_MAXIMUM)
     this.startConnectTimer()
   }
 
@@ -477,10 +547,18 @@ export class MqttWire {
   /**
    * Publish a message to the client.
    *
+   * Nothing is sent, and no packet ID or topic alias is used, when the
+   * message breaks a limit the client set in CONNECT.
+   *
    * @param topic - Topic name
    * @param payload - Message payload
    * @param options - Publish options
    * @returns Packet ID for QoS > 0, undefined for QoS 0
+   * @throws {StateError} when the session isn't connected
+   * @throws {ReceiveMaximumExceededError} at QoS 1 or 2 when the client's
+   *   Receive Maximum of unacknowledged messages is already reached
+   * @throws {PacketTooLargeError} when the encoded PUBLISH exceeds the
+   *   client's Maximum Packet Size
    */
   async publish(
     topic: string,
@@ -503,33 +581,27 @@ export class MqttWire {
     }
 
     const qos = options.qos ?? 0
-    let packetId: number | undefined
-
-    // Allocate packet ID for QoS > 0
-    if (qos > 0) {
-      if (!this.qosFlows.canSendOutbound()) {
-        throw new Error("receive maximum exceeded, cannot send more QoS > 0 messages")
-      }
-      packetId = this.packetIds.allocate()
+    if (qos > 0 && !this.qosFlows.canSendOutbound()) {
+      throw new ReceiveMaximumExceededError(this.qosFlows.outboundLimit)
     }
 
-    // Build and apply topic alias if available
+    // Pick the topic alias without assigning it until the packet is known to fit.
     let resolvedTopic = topic
     let topicAlias: number | undefined
-    if (this.topicAliases && this.protocolVersion === "5.0") {
-      const alias = this.topicAliases.getOrAssignOutbound(topic)
-      if (alias) {
-        topicAlias = alias.alias
-        if (!alias.sendTopic) {
-          resolvedTopic = "" // Use alias, don't send topic
-        }
+    const aliases = this.protocolVersion === "5.0" ? this.topicAliases : null
+    const alias = aliases?.peekOutbound(topic)
+    if (alias !== undefined) {
+      topicAlias = alias.alias
+      if (!alias.sendTopic) {
+        resolvedTopic = "" // Use alias, don't send topic
       }
     }
 
     const packet: PublishPacket = {
       type: PacketType.PUBLISH,
       topic: resolvedTopic,
-      packetId,
+      // Any id encodes to the same two bytes, so the size check needs no real one.
+      packetId: qos > 0 ? 1 : undefined,
       qos,
       retain: options.retain ?? false,
       dup: options.dup ?? false,
@@ -538,15 +610,24 @@ export class MqttWire {
         topicAlias !== undefined ? { ...options.properties, topicAlias } : options.properties
     }
 
+    const size = encodePacket(packet, this.protocolVersion).length
+    if (size > this.clientMaximumPacketSize) {
+      throw new PacketTooLargeError(size, this.clientMaximumPacketSize)
+    }
+
+    const packetId = qos > 0 ? this.packetIds.allocate() : undefined
+    const outbound: PublishPacket = { ...packet, packetId }
+    aliases?.getOrAssignOutbound(topic)
+
     // Track QoS flow before sending
     const now = Date.now()
     if (qos === 1) {
-      this.qosFlows.startQoS1Outbound(packet, now)
+      this.qosFlows.startQoS1Outbound(outbound, now)
     } else if (qos === 2) {
-      this.qosFlows.startQoS2Outbound(packet, now)
+      this.qosFlows.startQoS2Outbound(outbound, now)
     }
 
-    await this.sendPacket(packet)
+    await this.sendPacket(outbound)
     return packetId
   }
 
@@ -788,9 +869,7 @@ export class MqttWire {
     this.state = "connected"
     this._clientId = connack.properties?.assignedClientIdentifier ?? packet.clientId
 
-    // Reconfigure QoS tracker with client's receive maximum
-    // (create new tracker with client's value)
-    // Note: qosFlows was created with default, we'll respect client's receive maximum
+    this.qosFlows.setReceiveMaximum(this.clientReceiveMaximum)
 
     // Initialize topic alias manager
     this.topicAliases = new TopicAliasManager(
@@ -1422,7 +1501,7 @@ export class MqttWire {
         this.state
       )
     }
-    const data = encodePacket(packet, this.protocolVersion)
+    const data = this.encodeWithinClientLimit(packet)
     const batch = this.replyBatch
     if (batch === null) {
       await this.transmit([data])
@@ -1438,6 +1517,32 @@ export class MqttWire {
       // The session's last packet: the collected replies go out ahead of it.
       await this.transmit(batch.splice(0))
     }
+  }
+
+  /**
+   * Encode `packet` for the client. One over the client's Maximum Packet Size
+   * loses its Reason String and User Properties first, as each packet's
+   * property rules allow (MQTT-3.4.2-2 and its siblings); a PUBLISH keeps
+   * them, since they belong to the message.
+   *
+   * @throws {PacketTooLargeError} when the packet still doesn't fit; nothing
+   *   is sent, and a caller handling inbound packets ends the session
+   */
+  private encodeWithinClientLimit(packet: MqttPacket): Uint8Array {
+    const limit = this.clientMaximumPacketSize
+    const data = encodePacket(packet, this.protocolVersion)
+    if (data.length <= limit) {
+      return data
+    }
+    const trimmed = withoutDiagnostics(packet)
+    if (trimmed !== undefined) {
+      const smaller = encodePacket(trimmed, this.protocolVersion)
+      if (smaller.length <= limit) {
+        return smaller
+      }
+      throw new PacketTooLargeError(smaller.length, limit)
+    }
+    throw new PacketTooLargeError(data.length, limit)
   }
 
   /** Hand `parts` to `onSend` as one buffer. */
@@ -1501,8 +1606,9 @@ export class MqttWire {
     this.qos2Deliveries.clear()
     this.qosFlows.clear()
     this.packetIds.reset()
-    this.clientReceiveMaximum = 65535
-    this.clientMaximumPacketSize = 268435455
+    this.clientReceiveMaximum = DEFAULT_CLIENT_RECEIVE_MAXIMUM
+    this.clientMaximumPacketSize = DEFAULT_CLIENT_MAXIMUM_PACKET_SIZE
+    this.qosFlows.setReceiveMaximum(DEFAULT_CLIENT_RECEIVE_MAXIMUM)
     this.clientTopicAliasMaximum = 0
     this.clientKeepAlive = 0
     this.pingWindowStart = 0
