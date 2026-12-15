@@ -1521,11 +1521,12 @@ export class MqttWire {
 
   /**
    * Encode `packet` for the client. One over the client's Maximum Packet Size
-   * loses its Reason String and User Properties first, where the packet type
-   * allows it [MQTT-3.1.2-25]; a PUBLISH keeps them, since they belong to
-   * the message.
+   * loses its Reason String and User Properties first, as each packet's
+   * property rules allow (MQTT-3.4.2-2 and its siblings); a PUBLISH keeps
+   * them, since they belong to the message.
    *
-   * @throws {PacketTooLargeError} when the packet still doesn't fit
+   * @throws {PacketTooLargeError} when the packet still doesn't fit; nothing
+   *   is sent, and a caller handling inbound packets ends the session
    */
   private encodeWithinClientLimit(packet: MqttPacket): Uint8Array {
     const limit = this.clientMaximumPacketSize
