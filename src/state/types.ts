@@ -207,11 +207,13 @@ export type PublishOutcome = {
  *
  * With `pubackAfterDelivery`, the QoS 1 PUBACK and the QoS 2 PUBREC wait for
  * this hook: a hook that throws withholds the acknowledgement and ends the
- * session, so the client resends the message, and a returned
- * `PublishOutcome` sets its reason code. A QoS 2 failure outcome (0x80 or
- * above) ends that flow, so no PUBREL is expected for it. MQTT 3.1.1 has no
- * PUBACK or PUBREC reason code, so there a failure outcome withholds the
- * acknowledgement like a throw. Outside `pubackAfterDelivery` the
+ * session, so the client resends the message when it reconnects, and a
+ * returned `PublishOutcome` sets its reason code. A QoS 2 failure outcome
+ * (0x80 or above) ends that flow, so no PUBREL is expected for it. MQTT 3.1.1
+ * has no PUBACK or PUBREC reason code, and a 3.1.1 client resends only after
+ * it reconnects, so there a failure outcome ends the session like a throw:
+ * no acknowledgement, no DISCONNECT, and `onError` and `onDisconnect` get a
+ * `ProtocolError` carrying the outcome's reason code. Outside `pubackAfterDelivery` the
  * acknowledgement goes out first; outside `pubackAfterDelivery`, and for QoS
  * 0, a returned outcome is ignored.
  * The packet's topic is already resolved from topic alias if applicable.
@@ -309,11 +311,14 @@ export type MqttWireOptions = {
   /** Maximum retry count before giving up */
   readonly maxRetries?: number
   /**
-   * Send a QoS 1 PUBACK only after `onPublish` resolves, instead of the server
-   * acknowledging data it failed to handle. A hook that throws ends the
-   * session with no PUBACK for that message, so the client resends it when it
-   * reconnects; return a `PublishOutcome` with a failure reason code to refuse
-   * it and keep the session. Off by default: the PUBACK goes out before
+   * Send a QoS 1 PUBACK (or QoS 2 PUBREC) only after `onPublish` resolves,
+   * instead of the server acknowledging data it failed to handle. A hook that
+   * throws ends the session with no acknowledgement for that message, so the
+   * client resends it when it reconnects. On MQTT 5.0, return a
+   * `PublishOutcome` with a failure reason code to refuse it and keep the
+   * session. On MQTT 3.1.1, which can't carry the reason code, a failure
+   * outcome ends the session the same way as a throw, so the client resends
+   * on reconnect. Off by default: the acknowledgement goes out before
    * delivery.
    */
   readonly pubackAfterDelivery?: boolean

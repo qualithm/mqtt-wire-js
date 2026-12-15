@@ -130,8 +130,10 @@ By default the QoS 1 PUBACK and the QoS 2 PUBREC are sent before `onPublish` run
 session with no PUBACK or PUBREC for that message, so the client resends it when it reconnects. To
 refuse one message and keep the session, return a `PublishOutcome` with a `reasonCode` of 0x80 or
 above instead of throwing; it goes out as the PUBACK's or PUBREC's reason code, and a refused QoS 2
-message keeps no state. MQTT 3.1.1 has no reason code there, so a refusal withholds the
-acknowledgement.
+message keeps no state. MQTT 3.1.1 has no reason code there, and a 3.1.1 client resends only after
+it reconnects, so on 3.1.1 a refusal ends the session like a throw: no acknowledgement, no
+DISCONNECT, and `onError` and `onDisconnect` get a `ProtocolError` with the outcome's reason code.
+Close the transport in `onDisconnect` so the client reconnects and resends.
 
 ```ts
 const wire = new MqttWire(hooks, { pubackAfterDelivery: true })
