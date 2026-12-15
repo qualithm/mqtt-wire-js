@@ -255,7 +255,8 @@ export type OnUnsubscribeHook = (
 export type OnDisconnectHook = (packet?: DisconnectPacket, reason?: Error) => void | Promise<void>
 
 /**
- * Hook called when packet is ready to send to client.
+ * Hook called when packet is ready to send to client. The wire awaits it, so resolve once every
+ * byte is written, keeping what a short write leaves for the transport's drain.
  */
 export type OnSendHook = (data: Uint8Array) => void | Promise<void>
 

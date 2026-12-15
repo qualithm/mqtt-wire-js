@@ -33,9 +33,12 @@ import { MqttWire, PacketType } from "@qualithm/mqtt-wire"
 
 const server = net.createServer((socket) => {
   const wire = new MqttWire({
-    onSend: (data) => {
-      socket.write(data)
-    },
+    // Resolve once the bytes are handed to the kernel: the wire awaits this, so a
+    // publish() resolves only once its packet is written.
+    onSend: async (data) =>
+      new Promise<void>((resolve, reject) => {
+        socket.write(data, (error) => (error ? reject(error) : resolve()))
+      }),
 
     onConnect: (connect) => {
       console.log(`Client connected: ${connect.clientId}`)
@@ -72,6 +75,13 @@ const server = net.createServer((socket) => {
 
 server.listen(1883, () => console.log("MQTT server on port 1883"))
 ```
+
+`onSend` may return a promise, and the wire waits for it before it counts a packet as sent. Make it
+resolve only once every byte is written. Node's `socket.write` buffers what the kernel won't take
+yet, so its callback is enough. A transport whose `write` takes only part of the data and returns
+how much, such as a Bun TCP or TLS socket, must keep the rest, write it from the socket's `drain`
+handler, and resolve once the last byte is out. Bound what it keeps, and reject when the socket
+closes, so a peer that stops reading can't hold memory or a send forever.
 
 ## Usage
 

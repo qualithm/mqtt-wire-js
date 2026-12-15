@@ -192,7 +192,11 @@ function unref(timer: ReturnType<typeof setTimeout>): void {
  * @example
  * ```ts
  * const wire = new MqttWire({
- *   onSend: (data) => socket.write(data),
+ *   // Resolve once every byte is written: see the README on backpressure.
+ *   onSend: async (data) =>
+ *     new Promise<void>((resolve, reject) => {
+ *       socket.write(data, (error) => (error ? reject(error) : resolve()))
+ *     }),
  *   onConnect: (connect) => ({
  *     type: PacketType.CONNACK,
  *     sessionPresent: false,
