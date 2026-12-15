@@ -66,7 +66,9 @@ const server = net.createServer((socket) => {
   })
 
   // receive() resolves even when a hook throws; a rejection is a bug in the wire,
-  // so close the socket rather than let it go unhandled.
+  // so close the socket rather than let it go unhandled. Calls are serialized:
+  // overlapping calls are processed in arrival order, so there's no need to
+  // await one before the next chunk.
   socket.on("data", (chunk: Buffer) => {
     wire.receive(chunk).catch(() => socket.destroy())
   })

@@ -1850,7 +1850,10 @@ describe("MqttWire close races", () => {
       })
 
       const connecting = connectClient(wire, { keepAlive: 1 })
-      await wire.receive(MALFORMED)
+      // Queued behind onConnect, then released when disconnect() ends the session.
+      const malformed = wire.receive(MALFORMED)
+      await wire.disconnect()
+      await malformed
       pending.resolve()
       await connecting
 
@@ -2405,7 +2408,7 @@ describe("MqttWire inbound QoS 2 and flow control", () => {
     expect(wire.isConnected).toBe(true)
   })
 
-  it("counts QoS 1 publishes awaiting delivery against receiveMaximum", async () => {
+  it("handles a publish sent during a held QoS 1 delivery after it, within receiveMaximum", async () => {
     let release: () => void = () => undefined
     const onPublish = vi.fn(async (packet: PublishPacket) => {
       if (packet.qos === 1) {
@@ -2424,13 +2427,19 @@ describe("MqttWire inbound QoS 2 and flow control", () => {
     await receivePacket(wire, inbound(1))
     const qos1 = receivePacket(wire, inbound(2, 1))
     await Promise.resolve()
-    await receivePacket(wire, inbound(3))
+    const third = receivePacket(wire, inbound(3))
+    await Promise.resolve()
+    expect(sentPackets.length).toBe(before + 1)
     release()
-    await qos1
+    await Promise.all([qos1, third])
 
     const sent = sentPackets.slice(before).map(decodeSent)
-    expect(sent.map((p) => p.type)).toEqual([PacketType.PUBREC, PacketType.DISCONNECT])
-    expect(sent[1].reasonCode).toBe(0x93)
+    expect(sent.map((p) => p.type)).toEqual([
+      PacketType.PUBREC,
+      PacketType.PUBACK,
+      PacketType.PUBREC
+    ])
+    expect(wire.isConnected).toBe(true)
   })
 
   it("does not count a DUP resend of an unreleased id against receiveMaximum", async () => {
@@ -2711,7 +2720,7 @@ describe("MqttWire inbound publishes across concurrent receive() calls", () => {
     expect(wire.isConnected).toBe(true)
   })
 
-  it("sends nothing for a resend whose first delivery was refused", async () => {
+  it("delivers again a resend queued behind a refused first delivery", async () => {
     const { onPublish, release } = heldHook({ reasonCode: 0x83 })
     const { wire, sentPackets } = createWire({ onPublish }, { pubackAfterDelivery: true })
     await connectClient(wire)
@@ -2721,11 +2730,16 @@ describe("MqttWire inbound publishes across concurrent receive() calls", () => {
     await flush()
     const resend = receivePacket(wire, inbound(1, 2, true))
     await flush()
-    release()
-    await Promise.all([first, resend])
-
     expect(onPublish).toHaveBeenCalledTimes(1)
+    release()
+    await first
+    await flush()
+    release()
+    await resend
+
+    expect(onPublish).toHaveBeenCalledTimes(2)
     expect(sentPackets.slice(before).map(decodeAck)).toEqual([
+      { type: PacketType.PUBREC, reasonCode: 0x83 },
       { type: PacketType.PUBREC, reasonCode: 0x83 }
     ])
   })
@@ -2777,7 +2791,10 @@ describe("MqttWire inbound publishes across concurrent receive() calls", () => {
     const second = receivePacket(wire, inbound(2))
     await flush()
     release()
-    await Promise.all([first, second])
+    await first
+    await flush()
+    release()
+    await second
 
     expect(sentPackets.slice(before).map((p) => decodeSent(p).type)).toEqual([
       PacketType.PUBREC,
@@ -2797,7 +2814,10 @@ describe("MqttWire inbound publishes across concurrent receive() calls", () => {
     const second = receivePacket(wire, inbound(2, 1))
     await flush()
     release()
-    await Promise.all([first, second])
+    await first
+    await flush()
+    release()
+    await second
 
     expect(sentPackets.slice(before).map((p) => decodeSent(p).type)).toEqual([
       PacketType.PUBACK,
@@ -3050,7 +3070,7 @@ describe("MqttWire CONNECT in flight", () => {
     expect(onDisconnect).toHaveBeenCalledTimes(1)
   })
 
-  it("ends the session on a second CONNECT while the first one's onConnect runs", async () => {
+  it("ends the session, after the first CONNACK, on a second CONNECT sent while onConnect runs", async () => {
     const pending = deferred<ConnackPacket>()
     const onError = vi.fn()
     const onConnect = vi.fn(async () => pending.promise)
@@ -3058,15 +3078,18 @@ describe("MqttWire CONNECT in flight", () => {
 
     const first = connectClient(wire)
     await Promise.resolve()
-    await connectClient(wire)
+    const second = connectClient(wire)
     pending.resolve(accepted)
-    await first
+    await Promise.all([first, second])
 
     expect(onConnect).toHaveBeenCalledTimes(1)
     expect(onError).toHaveBeenCalledWith(
       expect.objectContaining({ message: "protocol error: unexpected CONNECT" })
     )
-    expect(sentPackets).toEqual([])
+    expect(sentPackets.map(decodeAck)).toEqual([
+      { type: PacketType.CONNACK, reasonCode: 0x00 },
+      { type: PacketType.DISCONNECT, reasonCode: 0x82 }
+    ])
     expect(wire.connectionState).toBe("disconnected")
   })
 })
@@ -4413,5 +4436,198 @@ describe("MqttWire client limits from CONNECT", () => {
     expect(wire.receiveMaximum).toBe(65535)
     expect(wire.maximumPacketSize).toBe(268435455)
     await expect(wire.publish("t", new Uint8Array(1000), { qos: 1 })).resolves.toBe(1)
+  })
+})
+
+describe("MqttWire overlapping receive() calls", () => {
+  /** Resolve after `ms` milliseconds. */
+  async function delay(ms: number): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, ms))
+  }
+
+  const accepted: ConnackPacket = {
+    type: PacketType.CONNACK,
+    sessionPresent: false,
+    reasonCode: 0x00
+  }
+
+  const connect: ConnectPacket = {
+    type: PacketType.CONNECT,
+    protocolVersion: "5.0",
+    clientId: "test-client",
+    cleanStart: true,
+    keepAlive: 60
+  }
+
+  function publish(packetId: number, payload: number): PublishPacket {
+    return {
+      type: PacketType.PUBLISH,
+      topic: "t",
+      packetId,
+      qos: 1,
+      retain: false,
+      dup: false,
+      payload: new Uint8Array([payload])
+    }
+  }
+
+  it("answers a SUBSCRIBE and PUBLISH pipelined behind a slow onConnect", async () => {
+    const onConnect = vi.fn(async () => {
+      await delay(20)
+      return accepted
+    })
+    const onPublish = vi.fn()
+    const { wire, sentPackets } = createWire({ onConnect, onPublish })
+
+    const calls = [
+      wire.receive(encodePacket(connect, "5.0")),
+      wire.receive(
+        encodePacket(
+          {
+            type: PacketType.SUBSCRIBE,
+            packetId: 1,
+            subscriptions: [{ topicFilter: "command/#", options: { qos: 1 } }]
+          },
+          "5.0"
+        )
+      ),
+      wire.receive(encodePacket(publish(2, 7), "5.0"))
+    ]
+    await Promise.all(calls)
+
+    expect(onConnect).toHaveBeenCalledTimes(1)
+    expect(onPublish).toHaveBeenCalledTimes(1)
+    expect(sentPackets.map((data) => decodeSent(data).type)).toEqual([
+      PacketType.CONNACK,
+      PacketType.SUBACK,
+      PacketType.PUBACK
+    ])
+  })
+
+  it("treats a second CONNECT sent during a slow onConnect as a protocol error", async () => {
+    const onConnect = vi.fn(async () => {
+      await delay(20)
+      return accepted
+    })
+    const onError = vi.fn()
+    const { wire, sentPackets } = createWire({ onConnect, onError })
+
+    await Promise.all([
+      wire.receive(encodePacket(connect, "5.0")),
+      wire.receive(encodePacket(connect, "5.0"))
+    ])
+
+    expect(onConnect).toHaveBeenCalledTimes(1)
+    expect(onError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: "protocol error: unexpected CONNECT", reasonCode: 0x82 })
+    )
+    expect(sentPackets.map(decodeAck)).toEqual([
+      { type: PacketType.CONNACK, reasonCode: 0x00 },
+      { type: PacketType.DISCONNECT, reasonCode: 0x82 }
+    ])
+    expect(wire.connectionState).toBe("disconnected")
+  })
+
+  it("delivers and acknowledges QoS 1 publishes in arrival order when the first hook is slower", async () => {
+    const delivered: number[] = []
+    const onPublish = vi.fn<OnPublishHook>(async (packet) => {
+      const id = packet.payload[0]
+      await delay(id === 1 ? 30 : 0)
+      delivered.push(id)
+    })
+    const { wire, sentPackets } = createWire({ onPublish }, { pubackAfterDelivery: true })
+    await connectClient(wire)
+    const before = sentPackets.length
+
+    await Promise.all([
+      wire.receive(encodePacket(publish(1, 1), "5.0")),
+      wire.receive(encodePacket(publish(2, 2), "5.0"))
+    ])
+
+    expect(delivered).toEqual([1, 2])
+    const acks = sentPackets.slice(before).map((data) => decodePacket(data, "5.0"))
+    expect(acks.map((ack) => ack.ok && ack.value.packet)).toEqual([
+      expect.objectContaining({ type: PacketType.PUBACK, packetId: 1 }),
+      expect.objectContaining({ type: PacketType.PUBACK, packetId: 2 })
+    ])
+  })
+
+  it("returns a promise that settles only after earlier calls finish", async () => {
+    let finishConnect: () => void = () => undefined
+    const onConnect = vi.fn(
+      async () =>
+        new Promise<ConnackPacket>((resolve) => {
+          finishConnect = () => {
+            resolve(accepted)
+          }
+        })
+    )
+    const { wire } = createWire({ onConnect })
+
+    const first = wire.receive(encodePacket(connect, "5.0"))
+    let pingDone = false
+    const second = wire.receive(encodePacket({ type: PacketType.PINGREQ }, "5.0")).then(() => {
+      pingDone = true
+    })
+    await delay(5)
+    expect(pingDone).toBe(false)
+
+    finishConnect()
+    await Promise.all([first, second])
+    expect(pingDone).toBe(true)
+  })
+
+  it("keeps handling later calls after one rejects", async () => {
+    const { wire, sentPackets } = createWire()
+
+    const rejected = wire.receive(undefined as unknown as Uint8Array)
+    const later = wire.receive(encodePacket(connect, "5.0"))
+
+    await expect(rejected).rejects.toThrow()
+    await later
+    expect(sentPackets.map((data) => decodeSent(data).type)).toEqual([PacketType.CONNACK])
+    expect(wire.isConnected).toBe(true)
+  })
+
+  it("settles a call made after the session ended while an earlier call is stuck in a hook", async () => {
+    const onConnect = vi.fn(
+      async (): Promise<ConnackPacket> =>
+        new Promise<ConnackPacket>(() => {
+          // Never settles and ignores its signal.
+        })
+    )
+    const { wire, sentPackets } = createWire({ onConnect })
+
+    const stuck = wire.receive(encodePacket(connect, "5.0"))
+    await delay(0)
+    await wire.disconnect()
+    await wire.receive(encodePacket({ type: PacketType.PINGREQ }, "5.0"))
+
+    expect(sentPackets).toEqual([])
+    expect(wire.connectionState).toBe("disconnected")
+    void stuck
+  })
+
+  it("drops chunks queued for a session that reset() ended", async () => {
+    const onConnect = vi.fn(
+      async (): Promise<ConnackPacket> =>
+        new Promise<ConnackPacket>(() => {
+          // Never settles: the session is reset while it runs.
+        })
+    )
+    const { wire, sentPackets } = createWire({ onConnect })
+
+    void wire.receive(encodePacket(connect, "5.0"))
+    const stale = wire.receive(encodePacket({ type: PacketType.PINGREQ }, "5.0"))
+    await delay(0)
+
+    wire.reset()
+    onConnect.mockImplementation(async () => Promise.resolve(accepted))
+    await wire.receive(encodePacket(connect, "5.0"))
+
+    // The stale call is released by the reset and handles nothing.
+    await stale
+    expect(wire.isConnected).toBe(true)
+    expect(sentPackets.map((data) => decodeSent(data).type)).toEqual([PacketType.CONNACK])
   })
 })
