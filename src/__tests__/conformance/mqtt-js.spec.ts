@@ -220,6 +220,53 @@ describe("mqtt.js conformance", () => {
     })
   })
 
+  describe("refused publish on MQTT 3.1.1 [MQTT-4.4.0-1]", () => {
+    it("closes the connection so the client resends after reconnect", async () => {
+      await server.stop()
+      let refusals = 0
+      server = new TestServer({
+        wireOptions: { pubackAfterDelivery: true },
+        publishOutcome: () => {
+          if (refusals === 0) {
+            refusals += 1
+            return { reasonCode: 0x80 }
+          }
+          return undefined
+        }
+      })
+      await server.start()
+
+      client = mqtt.connect(server.url, {
+        clientId: "refused-311-client",
+        protocolVersion: 4,
+        clean: false,
+        reconnectPeriod: 100
+      })
+      await new Promise<void>((resolve) => {
+        client!.once("connect", () => {
+          resolve()
+        })
+      })
+
+      const acknowledged = new Promise<void>((resolve, reject) => {
+        client!.publish("test/refused", "reading", { qos: 1 }, (error) => {
+          if (error) {
+            reject(error)
+          } else {
+            resolve()
+          }
+        })
+      })
+
+      await acknowledged
+
+      const publishes = server.events.filter((e) => e.type === "publish")
+      expect(publishes).toHaveLength(2)
+      expect(server.events.filter((e) => e.type === "connect")).toHaveLength(2)
+      expect(refusals).toBe(1)
+    })
+  })
+
   describe("SUBSCRIBE/SUBACK [§3.8, §3.9]", () => {
     it("handles single topic subscription", async () => {
       client = mqtt.connect(server.url, {
