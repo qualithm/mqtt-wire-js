@@ -470,7 +470,7 @@ describe("MqttWire (Server-Side)", () => {
       [0x83, 0],
       [0x00, 1]
     ])(
-      "on MQTT 3.1.1, withholds the PUBACK for a failure outcome (reason %p sends %p)",
+      "on MQTT 3.1.1, closes with no PUBACK for a failure outcome (reason %p sends %p)",
       async (reasonCode, sent) => {
         const { wire, sentPackets } = createWire(
           { onPublish: () => ({ reasonCode: reasonCode as 0x83 | 0x00 }) },
@@ -494,6 +494,7 @@ describe("MqttWire (Server-Side)", () => {
         )
 
         expect(sentPackets.length).toBe(before + sent)
+        expect(wire.isConnected).toBe(sent === 1)
       }
     )
 
@@ -2526,7 +2527,7 @@ describe("MqttWire inbound QoS 2 and flow control", () => {
     [0x83, 0],
     [0x00, 1]
   ])(
-    "on MQTT 3.1.1, withholds the PUBREC for a failure outcome (reason %p sends %p)",
+    "on MQTT 3.1.1, closes with no PUBREC for a failure outcome (reason %p sends %p)",
     async (reasonCode, sent) => {
       const { wire, sentPackets } = createWire(
         { onPublish: () => ({ reasonCode: reasonCode as 0x83 | 0x00 }) },
@@ -2539,6 +2540,7 @@ describe("MqttWire inbound QoS 2 and flow control", () => {
 
       expect(sentPackets.length).toBe(before + sent)
       expect(inboundFlows(wire).size).toBe(sent)
+      expect(wire.isConnected).toBe(sent === 1)
     }
   )
 
@@ -4629,5 +4631,107 @@ describe("MqttWire overlapping receive() calls", () => {
     await stale
     expect(wire.isConnected).toBe(true)
     expect(sentPackets.map((data) => decodeSent(data).type)).toEqual([PacketType.CONNACK])
+  })
+})
+
+describe("MqttWire refused publishes on MQTT 3.1.1", () => {
+  const qos1: PublishPacket = {
+    type: PacketType.PUBLISH,
+    topic: "bad",
+    packetId: 4,
+    qos: 1,
+    retain: false,
+    dup: false,
+    payload: new Uint8Array([1])
+  }
+
+  function refusingWire(onPublish: OnPublishHook): {
+    wire: MqttWire
+    sentPackets: Uint8Array[]
+    onError: Mock
+    onDisconnect: Mock
+  } {
+    const onError = vi.fn()
+    const onDisconnect = vi.fn()
+    const { wire, sentPackets } = createWire(
+      { onPublish, onError, onDisconnect },
+      { pubackAfterDelivery: true }
+    )
+    return { wire, sentPackets, onError, onDisconnect }
+  }
+
+  it.each([0, 60])(
+    "closes with no PUBACK and no DISCONNECT for a failure outcome at keepalive %p",
+    async (keepAlive) => {
+      const { wire, sentPackets, onError, onDisconnect } = refusingWire(() => ({
+        reasonCode: 0x83
+      }))
+      await connectClient(wire, { protocolVersion: "3.1.1", keepAlive })
+      const before = sentPackets.length
+
+      await receivePacket(wire, qos1, "3.1.1")
+
+      expect(sentPackets.length).toBe(before)
+      expect(wire.connectionState).toBe("disconnected")
+      expect(onError).toHaveBeenCalledTimes(1)
+      const error = onError.mock.calls[0]?.[0] as ProtocolError
+      expect(error).toBeInstanceOf(ProtocolError)
+      expect(error.reasonCode).toBe(0x83)
+      expect(error.message).toBe("publish 4 refused with 0x83")
+      expect(onDisconnect).toHaveBeenCalledWith(undefined, error)
+    }
+  )
+
+  it("closes the same way when the hook throws", async () => {
+    const failure = new Error("forward failed")
+    const { wire, sentPackets, onError, onDisconnect } = refusingWire(() => {
+      throw failure
+    })
+    await connectClient(wire, { protocolVersion: "3.1.1", keepAlive: 0 })
+    const before = sentPackets.length
+
+    await receivePacket(wire, qos1, "3.1.1")
+
+    expect(sentPackets.length).toBe(before)
+    expect(wire.connectionState).toBe("disconnected")
+    expect(onError).toHaveBeenCalledWith(failure)
+    expect(onDisconnect).toHaveBeenCalledWith(undefined, failure)
+  })
+
+  it("sends nothing when the session ended while the refusing hook ran", async () => {
+    let refuse: () => void = () => undefined
+    const { wire, sentPackets, onError } = refusingWire(
+      async () =>
+        new Promise((resolve) => {
+          refuse = () => {
+            resolve({ reasonCode: 0x83 })
+          }
+        })
+    )
+    await connectClient(wire, { protocolVersion: "3.1.1" })
+    const before = sentPackets.length
+
+    const publishing = receivePacket(wire, qos1, "3.1.1")
+    await Promise.resolve()
+    await wire.disconnect()
+    refuse()
+    await publishing
+
+    expect(sentPackets.length).toBe(before)
+    expect(onError).not.toHaveBeenCalled()
+  })
+
+  it("keeps MQTT 5.0 unchanged: a PUBACK with the reason code, session kept", async () => {
+    const { wire, sentPackets, onError } = refusingWire(() => ({ reasonCode: 0x83 }))
+    await connectClient(wire, { keepAlive: 0 })
+    const before = sentPackets.length
+
+    await receivePacket(wire, qos1)
+
+    expect(sentPackets.slice(before).map(decodeAck)).toEqual([
+      { type: PacketType.PUBACK, reasonCode: 0x83 }
+    ])
+    expect(wire.isConnected).toBe(true)
+    expect(onError).not.toHaveBeenCalled()
   })
 })

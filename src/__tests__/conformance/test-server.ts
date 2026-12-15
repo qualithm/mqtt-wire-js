@@ -18,6 +18,7 @@ import type {
   UnsubackPacket,
   UnsubscribePacket
 } from "../../packets/types.js"
+import type { MqttWireOptions, PublishOutcome } from "../../state/types.js"
 import { MqttWire } from "../../wire.js"
 
 // -----------------------------------------------------------------------------
@@ -43,6 +44,10 @@ export type TestServerOptions = {
   readonly port?: number
   /** Host to bind to (default: 127.0.0.1) */
   readonly host?: string
+  /** Options for each connection's MqttWire */
+  readonly wireOptions?: MqttWireOptions
+  /** Answer for each publish, after it is recorded (default: none) */
+  readonly publishOutcome?: (packet: PublishPacket) => PublishOutcome | undefined
 }
 
 // -----------------------------------------------------------------------------
@@ -73,7 +78,7 @@ export type TestServerOptions = {
  * ```
  */
 export class TestServer {
-  private readonly options: Required<TestServerOptions>
+  private readonly options: Required<Pick<TestServerOptions, "port" | "host">> & TestServerOptions
   private server: net.Server | null = null
   private readonly connections = new Map<net.Socket, MqttWire>()
   private readonly eventListeners = new Map<string, (() => void)[]>()
@@ -86,6 +91,7 @@ export class TestServer {
 
   constructor(options: TestServerOptions = {}) {
     this.options = {
+      ...options,
       port: options.port ?? 0,
       host: options.host ?? "127.0.0.1"
     }
@@ -267,85 +273,91 @@ export class TestServer {
   private handleConnection(socket: net.Socket): void {
     let clientId = "unknown"
 
-    const wire = new MqttWire({
-      onSend: (data) => {
-        socket.write(data)
-      },
+    const wire = new MqttWire(
+      {
+        onSend: (data) => {
+          socket.write(data)
+        },
 
-      onConnect: (connect: ConnectPacket): ConnackPacket => {
-        clientId = connect.clientId || `auto-${String(Date.now())}`
-        this.recordEvent({
-          type: "connect",
-          clientId,
-          packet: connect
-        })
+        onConnect: (connect: ConnectPacket): ConnackPacket => {
+          clientId = connect.clientId || `auto-${String(Date.now())}`
+          this.recordEvent({
+            type: "connect",
+            clientId,
+            packet: connect
+          })
 
-        return {
-          type: PacketType.CONNACK,
-          sessionPresent: false,
-          reasonCode: 0x00,
-          properties:
-            connect.protocolVersion === "5.0"
-              ? {
-                  assignedClientIdentifier: connect.clientId ? undefined : clientId
-                }
-              : undefined
+          return {
+            type: PacketType.CONNACK,
+            sessionPresent: false,
+            reasonCode: 0x00,
+            properties:
+              connect.protocolVersion === "5.0"
+                ? {
+                    assignedClientIdentifier: connect.clientId ? undefined : clientId
+                  }
+                : undefined
+          }
+        },
+
+        onPublish: (packet: PublishPacket) => {
+          const payload = new TextDecoder().decode(packet.payload)
+          this.publishedMessages.push({ topic: packet.topic, payload })
+          this.recordEvent({
+            type: "publish",
+            clientId,
+            packet
+          })
+          return this.options.publishOutcome?.(packet)
+        },
+
+        onSubscribe: (packet: SubscribePacket): SubackPacket => {
+          this.recordEvent({
+            type: "subscribe",
+            clientId,
+            packet
+          })
+
+          return {
+            type: PacketType.SUBACK,
+            packetId: packet.packetId,
+            reasonCodes: packet.subscriptions.map((s) => s.options.qos)
+          }
+        },
+
+        onUnsubscribe: (packet: UnsubscribePacket): UnsubackPacket => {
+          this.recordEvent({
+            type: "unsubscribe",
+            clientId,
+            packet
+          })
+
+          return {
+            type: PacketType.UNSUBACK,
+            packetId: packet.packetId,
+            reasonCodes: packet.topicFilters.map(() => 0x00 as const)
+          }
+        },
+
+        onDisconnect: () => {
+          this.recordEvent({
+            type: "disconnect",
+            clientId
+          })
+          // The wire has ended the session; close the transport too.
+          socket.end()
+        },
+
+        onError: (error) => {
+          this.recordEvent({
+            type: "error",
+            clientId,
+            error
+          })
         }
       },
-
-      onPublish: (packet: PublishPacket) => {
-        const payload = new TextDecoder().decode(packet.payload)
-        this.publishedMessages.push({ topic: packet.topic, payload })
-        this.recordEvent({
-          type: "publish",
-          clientId,
-          packet
-        })
-      },
-
-      onSubscribe: (packet: SubscribePacket): SubackPacket => {
-        this.recordEvent({
-          type: "subscribe",
-          clientId,
-          packet
-        })
-
-        return {
-          type: PacketType.SUBACK,
-          packetId: packet.packetId,
-          reasonCodes: packet.subscriptions.map((s) => s.options.qos)
-        }
-      },
-
-      onUnsubscribe: (packet: UnsubscribePacket): UnsubackPacket => {
-        this.recordEvent({
-          type: "unsubscribe",
-          clientId,
-          packet
-        })
-
-        return {
-          type: PacketType.UNSUBACK,
-          packetId: packet.packetId,
-          reasonCodes: packet.topicFilters.map(() => 0x00 as const)
-        }
-      },
-
-      onDisconnect: () => {
-        this.recordEvent({
-          type: "disconnect",
-          clientId
-        })
-      },
-
-      onError: (error) => {
-        this.recordEvent({
-          type: "error",
-          clientId,
-          error
-        })
-      }
-    })
+      this.options.wireOptions
+    )
 
     this.connections.set(socket, wire)
 
