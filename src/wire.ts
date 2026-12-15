@@ -976,9 +976,9 @@ export class MqttWire {
   }
 
   /**
-   * The PUBACK or PUBREC answering a delivered publish, or undefined to
-   * withhold it. MQTT 3.1.1 can't carry a reason code, so a failure outcome
-   * withholds it.
+   * The PUBACK or PUBREC answering a delivered publish, or undefined when
+   * there is none to send. MQTT 3.1.1 can't carry a reason code, so a failure
+   * outcome has none, and the caller closes the connection instead.
    */
   private ackFor<T extends PubackPacket | PubrecPacket>(
     ack: T,
@@ -1119,17 +1119,23 @@ export class MqttWire {
   private async handleQoS1Publish(packet: PublishPacket, packetId: number): Promise<void> {
     const puback: PubackPacket = { type: PacketType.PUBACK, packetId }
     if (this.options.pubackAfterDelivery) {
-      // Deliver, then acknowledge: a hook that throws skips the PUBACK, so
-      // the client still holds the message and resends it.
+      // Deliver, then acknowledge: a hook that throws skips the PUBACK and
+      // ends the session, so the client resends the message on reconnect.
       const release = this.holdInboundSlot()
       try {
         const { signal } = this.hookAbort
-        const answer = this.ackFor(puback, await this.deliverAwaited(packet, signal))
+        const outcome = await this.deliverAwaited(packet, signal)
+        const answer = this.ackFor(puback, outcome)
         release()
         // The hook may have ended the session; nothing follows its DISCONNECT.
-        if (answer !== undefined && !signal.aborted && this.isConnected) {
-          await this.sendPacket(answer)
+        if (signal.aborted || !this.isConnected) {
+          return
         }
+        if (answer === undefined) {
+          await this.closeOnRefused311(packetId, outcome)
+          return
+        }
+        await this.sendPacket(answer)
       } finally {
         release()
       }
@@ -1184,9 +1190,14 @@ export class MqttWire {
     const release = this.holdInboundSlot()
     try {
       const { signal } = this.hookAbort
-      const answer = this.ackFor(pubrec, await this.deliverAwaited(packet, signal))
+      const outcome = await this.deliverAwaited(packet, signal)
+      const answer = this.ackFor(pubrec, outcome)
       release()
-      if (answer === undefined || signal.aborted || !this.isConnected) {
+      if (signal.aborted || !this.isConnected) {
+        return
+      }
+      if (answer === undefined) {
+        await this.closeOnRefused311(pubrec.packetId, outcome)
         return
       }
       if ((answer.reasonCode ?? 0x00) < 0x80) {
@@ -1196,6 +1207,25 @@ export class MqttWire {
     } finally {
       release()
     }
+  }
+
+  /**
+   * End an MQTT 3.1.1 session whose publish the hook refused. 3.1.1 has no
+   * reason code to send and a client resends an unacknowledged publish only on
+   * reconnect [MQTT-4.4.0-1], so the connection closes with no acknowledgement
+   * and no DISCONNECT, through `onError` and `onDisconnect`.
+   */
+  private async closeOnRefused311(
+    packetId: number,
+    outcome: PublishOutcome | undefined
+  ): Promise<void> {
+    const reasonCode = outcome?.reasonCode ?? 0x80
+    await this.handleProtocolError(
+      new ProtocolError(
+        `publish ${String(packetId)} refused with 0x${reasonCode.toString(16)}`,
+        reasonCode
+      )
+    )
   }
 
   private handlePuback(packet: PubackPacket): void {
