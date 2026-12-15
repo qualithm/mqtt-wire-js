@@ -262,7 +262,11 @@ function unref(timer: ReturnType<typeof setTimeout>): void {
  * @example
  * ```ts
  * const wire = new MqttWire({
- *   onSend: (data) => socket.write(data),
+ *   // Resolve once every byte is written: see the README on backpressure.
+ *   onSend: async (data) =>
+ *     new Promise<void>((resolve, reject) => {
+ *       socket.write(data, (error) => (error ? reject(error) : resolve()))
+ *     }),
  *   onConnect: (connect) => ({
  *     type: PacketType.CONNACK,
  *     sessionPresent: false,
@@ -360,6 +364,10 @@ export class MqttWire {
    * false when the delivery threw, since the session is closing.
    */
   private readonly qos2Deliveries = new Map<number, Promise<boolean>>()
+  /** Settles once every `receive()` call so far has been handled; replaced by `reset()`. */
+  private receiveChain: Promise<void> = Promise.resolve()
+  /** `receive()` calls of this session not yet settled. */
+  private receivesInFlight = 0
   /** The server's Receive Maximum for inbound publishes. */
   private readonly serverReceiveMaximum: number
   /** Per-packet decode bounds from the options. */
@@ -453,13 +461,65 @@ export class MqttWire {
    * (TCP socket, WebSocket, etc.). Complete packets will be parsed
    * and appropriate hooks called.
    *
+   * Calls are serialized: a call made while an earlier one is still awaiting
+   * a hook waits for it, so overlapping calls are processed in arrival order
+   * and `void wire.receive(chunk)` per transport chunk is safe. The returned
+   * promise settles once this chunk's frames are handled; a call that
+   * rejects doesn't hold up later ones.
+   *
    * Resolves even when a hook throws: the error goes to `onError`, the
    * session ends (DISCONNECT 0x80 on 5.0) and `onDisconnect` runs with it.
-   * Frames after the failing one in the same chunk are dropped.
+   * Frames after the failing one are dropped.
    *
    * @param data - Incoming data chunk
    */
   async receive(data: Uint8Array): Promise<void> {
+    const { generation } = this
+    // Bytes arriving count as activity even while an earlier chunk is handled.
+    this.lastActivity = Date.now()
+    // With no call in flight, start at once, so the chunk's handling begins
+    // before this returns, as it did before calls were serialized.
+    const queued =
+      this.receivesInFlight === 0
+        ? this.receiveNow(data)
+        : this.afterEarlierReceives().then(async () => {
+            if (generation === this.generation) {
+              await this.receiveNow(data)
+            }
+          })
+    this.receivesInFlight += 1
+    const run = queued.finally(() => {
+      if (generation === this.generation) {
+        this.receivesInFlight -= 1
+      }
+    })
+    this.receiveChain = run.catch(() => undefined)
+    return run
+  }
+
+  /**
+   * Settles once every earlier `receive()` call has finished, or once the
+   * session ends, so a hook that ignores its signal can't hold later calls.
+   */
+  private async afterEarlierReceives(): Promise<void> {
+    const { signal } = this.hookAbort
+    if (signal.aborted) {
+      return
+    }
+    let onAbort: () => void = () => undefined
+    const aborted = new Promise<void>((resolve) => {
+      onAbort = resolve
+      signal.addEventListener("abort", onAbort, { once: true })
+    })
+    try {
+      await Promise.race([this.receiveChain, aborted])
+    } finally {
+      signal.removeEventListener("abort", onAbort)
+    }
+  }
+
+  /** Handle one chunk, once every earlier `receive()` call has finished. */
+  private async receiveNow(data: Uint8Array): Promise<void> {
     if (this.sessionEnded || this.closing) {
       return
     }
@@ -473,7 +533,7 @@ export class MqttWire {
     const { generation } = this
 
     if (!this.options.batchReplies || this.replyBatch !== null) {
-      // Unbatched, or a concurrent call's sends join the batch already collecting.
+      // Unbatched, or a hook's own receive() call joins the batch already collecting.
       await this.handleFrames(generation)
       return
     }
@@ -1616,6 +1676,8 @@ export class MqttWire {
     this.connectReceived = false
     this.connecting = null
     this.connackSend = null
+    this.receiveChain = Promise.resolve()
+    this.receivesInFlight = 0
     this._clientId = null
     this.state = "awaiting-connect"
   }
