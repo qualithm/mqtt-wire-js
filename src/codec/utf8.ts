@@ -43,7 +43,9 @@ export type MqttBinaryDecodeResult = {
 
 // Use global TextEncoder/TextDecoder for performance
 const textEncoder = new TextEncoder()
-const textDecoder = new TextDecoder("utf-8", { fatal: true })
+// ignoreBOM keeps a leading U+FEFF in the string: 0xEF 0xBB 0xBF is always that
+// character and is never skipped or stripped [MQTT-1.5.4-3].
+const textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
 
 // -----------------------------------------------------------------------------
 // Validation

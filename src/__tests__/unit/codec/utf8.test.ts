@@ -279,6 +279,29 @@ describe("utf8", () => {
     })
   })
 
+  describe("leading U+FEFF [MQTT-1.5.4-3]", () => {
+    const bomBytes = [0xef, 0xbb, 0xbf, 0x61, 0x2f, 0x62]
+
+    it("keeps it in decodeUtf8", () => {
+      expect(decodeUtf8(new Uint8Array(bomBytes))).toEqual({ ok: true, value: "\ufeffa/b" })
+    })
+
+    it("keeps it in decodeMqttString", () => {
+      const result = decodeMqttString(new Uint8Array([0x00, 0x06, ...bomBytes]), 0)
+      expect(result).toEqual({ ok: true, value: { value: "\ufeffa/b", bytesRead: 8 } })
+    })
+
+    it("round-trips through encodeMqttString and decodeMqttString", () => {
+      const result = decodeMqttString(encodeMqttString("\ufeffa/b"), 0)
+      expect(result.ok && result.value.value).toBe("\ufeffa/b")
+    })
+
+    it("still rejects malformed UTF-8 after it", () => {
+      const result = decodeMqttString(new Uint8Array([0x00, 0x04, 0xef, 0xbb, 0xbf, 0xff]), 0)
+      expect(!result.ok && result.error.code).toBe("MALFORMED_UTF8")
+    })
+  })
+
   describe("encodeMqttBinary / decodeMqttBinary", () => {
     it("encodes binary data with length prefix", () => {
       const data = new Uint8Array([0x01, 0x02, 0x03])

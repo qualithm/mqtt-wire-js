@@ -1638,6 +1638,45 @@ describe("decodePacket", () => {
     })
   })
 
+  describe("leading U+FEFF in strings [MQTT-1.5.4-3]", () => {
+    const version = "5.0"
+
+    it("keeps it in a PUBLISH topic and a user property", () => {
+      const bytes = encodePacket(
+        {
+          type: PacketType.PUBLISH,
+          topic: "\ufeffa/b",
+          qos: 0,
+          retain: false,
+          dup: false,
+          payload: new Uint8Array(),
+          properties: { userProperties: [["\ufeffkey", "\ufeffvalue"]] }
+        },
+        version
+      )
+      const result = decodePacket(bytes, version)
+      expect(result.ok && result.value.packet).toMatchObject({
+        topic: "\ufeffa/b",
+        properties: { userProperties: [["\ufeffkey", "\ufeffvalue"]] }
+      })
+    })
+
+    it.each(["3.1.1", "5.0"] as const)("keeps it in a CONNECT client ID on %s", (protocol) => {
+      const bytes = encodePacket(
+        {
+          type: PacketType.CONNECT,
+          protocolVersion: protocol,
+          clientId: "\ufeffdev_x",
+          cleanStart: true,
+          keepAlive: 60
+        },
+        protocol
+      )
+      const result = decodePacket(bytes, protocol)
+      expect(result.ok && result.value.packet).toMatchObject({ clientId: "\ufeffdev_x" })
+    })
+  })
+
   describe("edge cases", () => {
     it("decodes QoS 2 PUBLISH with DUP flag", () => {
       const original: PublishPacket = {
