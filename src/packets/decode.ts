@@ -1069,36 +1069,35 @@ export type DecodedPacket = {
   readonly bytesRead: number
 }
 
-/** Required flags for packet types that must be 0x02 */
-const REQUIRED_FLAGS_0X02: ReadonlySet<number> = new Set([
-  PacketType.PUBREL,
-  PacketType.SUBSCRIBE,
-  PacketType.UNSUBSCRIBE
-])
-
-/** Spec section references for flag validation errors */
-const FLAG_SPEC_REFS: Readonly<Record<number, string>> = {
-  [PacketType.PUBREL]: "§3.6.1",
-  [PacketType.SUBSCRIBE]: "§3.8.1",
-  [PacketType.UNSUBSCRIBE]: "§3.10.1"
+/** What the fixed header of each packet type must hold. */
+type FixedHeaderRule = {
+  /** Packet name for error messages. */
+  readonly name: string
+  /** The reserved flag bits; PUBLISH has none, since its flags carry data. */
+  readonly flags?: number
+  /** The packet is its fixed header alone. */
+  readonly empty?: boolean
+  /** MQTT specification section. */
+  readonly specRef: string
 }
 
-/** Packet names for error messages */
-const PACKET_NAMES: Readonly<Record<number, string>> = {
-  [PacketType.PUBREL]: "pubrel",
-  [PacketType.SUBSCRIBE]: "subscribe",
-  [PacketType.UNSUBSCRIBE]: "unsubscribe",
-  [PacketType.PINGREQ]: "pingreq",
-  [PacketType.PINGRESP]: "pingresp"
-}
-
-/** Zero-length packet types */
-const ZERO_LENGTH_PACKETS: ReadonlySet<number> = new Set([PacketType.PINGREQ, PacketType.PINGRESP])
-
-/** Spec section for zero-length errors */
-const ZERO_LENGTH_SPEC_REFS: Readonly<Record<number, string>> = {
-  [PacketType.PINGREQ]: "§3.12.1",
-  [PacketType.PINGRESP]: "§3.13.1"
+/** Fixed header rules per §2.1.3 and each packet's own section [MQTT-2.1.3-1]. */
+const FIXED_HEADER_RULES: Readonly<Partial<Record<number, FixedHeaderRule>>> = {
+  [PacketType.CONNECT]: { name: "connect", flags: 0x00, specRef: "§3.1.1" },
+  [PacketType.CONNACK]: { name: "connack", flags: 0x00, specRef: "§3.2.1" },
+  [PacketType.PUBLISH]: { name: "publish", specRef: "§3.3.1" },
+  [PacketType.PUBACK]: { name: "puback", flags: 0x00, specRef: "§3.4.1" },
+  [PacketType.PUBREC]: { name: "pubrec", flags: 0x00, specRef: "§3.5.1" },
+  [PacketType.PUBREL]: { name: "pubrel", flags: 0x02, specRef: "§3.6.1" },
+  [PacketType.PUBCOMP]: { name: "pubcomp", flags: 0x00, specRef: "§3.7.1" },
+  [PacketType.SUBSCRIBE]: { name: "subscribe", flags: 0x02, specRef: "§3.8.1" },
+  [PacketType.SUBACK]: { name: "suback", flags: 0x00, specRef: "§3.9.1" },
+  [PacketType.UNSUBSCRIBE]: { name: "unsubscribe", flags: 0x02, specRef: "§3.10.1" },
+  [PacketType.UNSUBACK]: { name: "unsuback", flags: 0x00, specRef: "§3.11.1" },
+  [PacketType.PINGREQ]: { name: "pingreq", flags: 0x00, empty: true, specRef: "§3.12.1" },
+  [PacketType.PINGRESP]: { name: "pingresp", flags: 0x00, empty: true, specRef: "§3.13.1" },
+  [PacketType.DISCONNECT]: { name: "disconnect", flags: 0x00, specRef: "§3.14.1" },
+  [PacketType.AUTH]: { name: "auth", flags: 0x00, specRef: "§3.15.1" }
 }
 
 /** Decoder context passed to individual decoders. */
@@ -1201,35 +1200,28 @@ export function decodePacket(
     return payloadReader
   }
 
-  // Validate flags for packets requiring 0x02
-  if (REQUIRED_FLAGS_0X02.has(packetType) && flags !== 0x02) {
-    const packetName = PACKET_NAMES[packetType] ?? "packet"
-    return err(
-      decodeError(
-        "MALFORMED_PACKET",
-        `${packetName} flags must be 0x02`,
-        FLAG_SPEC_REFS[packetType]
-      )
-    )
-  }
-
-  // Validate zero-length packets
-  if (ZERO_LENGTH_PACKETS.has(packetType) && remainingLength !== 0) {
-    const packetName = PACKET_NAMES[packetType] ?? "packet"
-    return err(
-      decodeError(
-        "MALFORMED_PACKET",
-        `${packetName} must have remaining length 0`,
-        ZERO_LENGTH_SPEC_REFS[packetType]
-      )
-    )
-  }
-
-  // Look up decoder for packet type
+  // Look up the rules and decoder for the packet type
+  const rule = FIXED_HEADER_RULES[packetType]
   const decoder = PACKET_DECODERS[packetType]
-  if (!decoder) {
+  if (!rule || !decoder) {
     return err(
       decodeError("MALFORMED_PACKET", `unknown packet type: ${String(packetType)}`, "§2.1.2")
+    )
+  }
+
+  if (rule.flags !== undefined && flags !== rule.flags) {
+    return err(
+      decodeError(
+        "MALFORMED_PACKET",
+        `${rule.name} flags must be 0x0${String(rule.flags)}`,
+        rule.specRef
+      )
+    )
+  }
+
+  if (rule.empty === true && remainingLength !== 0) {
+    return err(
+      decodeError("MALFORMED_PACKET", `${rule.name} must have remaining length 0`, rule.specRef)
     )
   }
 
@@ -1243,6 +1235,18 @@ export function decodePacket(
 
   if (!result.ok) {
     return result
+  }
+
+  // The remaining length counts this packet's fields and nothing else.
+  const unread = payloadReader.value.remaining
+  if (unread > 0) {
+    return err(
+      decodeError(
+        "MALFORMED_PACKET",
+        `${rule.name} has ${String(unread)} bytes after its last field`,
+        rule.specRef
+      )
+    )
   }
 
   const bytesRead = reader.offset - startOffset
