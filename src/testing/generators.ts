@@ -8,9 +8,9 @@
  *
  * fc.assert(
  *   fc.property(arbPublishPacket, (packet) => {
- *     const encoded = encodePacket(packet)
- *     const decoded = decodePacket(encoded)
- *     return decoded.ok && deepEqual(decoded.value, packet)
+ *     const encoded = encodePacket(packet, "5.0")
+ *     const decoded = decodePacket(encoded, "5.0")
+ *     return decoded.ok && deepEqual(decoded.value.packet, packet)
  *   })
  * )
  * ```
@@ -247,7 +247,7 @@ export const arbConnackProperties: fc.Arbitrary<ConnackProperties | undefined> =
     {
       sessionExpiryInterval: fc.option(fc.integer({ min: 0, max: 0xffffffff }), { nil: undefined }),
       receiveMaximum: fc.option(fc.integer({ min: 1, max: 65535 }), { nil: undefined }),
-      maximumQoS: fc.option(arbQoS, { nil: undefined }),
+      maximumQoS: fc.option(fc.constantFrom(0, 1), { nil: undefined }),
       retainAvailable: fc.option(fc.boolean(), { nil: undefined }),
       maximumPacketSize: fc.option(fc.integer({ min: 1, max: 268435455 }), { nil: undefined }),
       assignedClientIdentifier: fc.option(arbClientId, { nil: undefined }),
@@ -453,35 +453,54 @@ export const arbWillMessage: fc.Arbitrary<WillMessage> = fc.record(
 // -----------------------------------------------------------------------------
 
 /**
- * Arbitrary for CONNECT packets.
+ * `packet` as a 3.1.1 CONNECT can carry it: no properties, and a password only
+ * with a username [MQTT-3.1.2-22].
  */
-export const arbConnectPacket: fc.Arbitrary<ConnectPacket> = fc.record(
-  {
-    type: fc.constant(PacketType.CONNECT as typeof PacketType.CONNECT),
-    protocolVersion: arbProtocolVersion,
-    clientId: arbClientId,
-    cleanStart: fc.boolean(),
-    keepAlive: fc.integer({ min: 0, max: 65535 }),
-    username: fc.option(arbMqttString, { nil: undefined }),
-    password: fc.option(arbSmallBinary, { nil: undefined }),
-    will: fc.option(arbWillMessage, { nil: undefined }),
-    properties: arbConnectProperties
-  },
-  { requiredKeys: ["type", "protocolVersion", "clientId", "cleanStart", "keepAlive"] }
-)
+function asConnect311(packet: ConnectPacket): ConnectPacket {
+  return {
+    ...packet,
+    password: packet.username === undefined ? undefined : packet.password,
+    will: packet.will && { ...packet.will, properties: undefined },
+    properties: undefined
+  }
+}
+
+/**
+ * Arbitrary for CONNECT packets, at both versions. A 3.1.1 one carries only
+ * what 3.1.1 can.
+ */
+export const arbConnectPacket: fc.Arbitrary<ConnectPacket> = fc
+  .record(
+    {
+      type: fc.constant(PacketType.CONNECT as typeof PacketType.CONNECT),
+      protocolVersion: arbProtocolVersion,
+      clientId: arbClientId,
+      cleanStart: fc.boolean(),
+      keepAlive: fc.integer({ min: 0, max: 65535 }),
+      username: fc.option(arbMqttString, { nil: undefined }),
+      password: fc.option(arbSmallBinary, { nil: undefined }),
+      will: fc.option(arbWillMessage, { nil: undefined }),
+      properties: arbConnectProperties
+    },
+    { requiredKeys: ["type", "protocolVersion", "clientId", "cleanStart", "keepAlive"] }
+  )
+  .map((packet) => (packet.protocolVersion === "5.0" ? packet : asConnect311(packet)))
 
 /**
  * Arbitrary for CONNACK packets.
  */
-export const arbConnackPacket: fc.Arbitrary<ConnackPacket> = fc.record(
-  {
-    type: fc.constant(PacketType.CONNACK as typeof PacketType.CONNACK),
-    sessionPresent: fc.boolean(),
-    reasonCode: arbReasonCode,
-    properties: arbConnackProperties
-  },
-  { requiredKeys: ["type", "sessionPresent", "reasonCode"] }
-)
+export const arbConnackPacket: fc.Arbitrary<ConnackPacket> = fc
+  .record(
+    {
+      type: fc.constant(PacketType.CONNACK as typeof PacketType.CONNACK),
+      sessionPresent: fc.boolean(),
+      reasonCode: arbReasonCode,
+      properties: arbConnackProperties
+    },
+    { requiredKeys: ["type", "sessionPresent", "reasonCode"] }
+  )
+  // Only a success may report a session [MQTT-3.2.2-6]
+  .map((packet) => (packet.reasonCode === 0x00 ? packet : { ...packet, sessionPresent: false }))
 
 /**
  * Arbitrary for PUBLISH packets (QoS 0).
@@ -622,12 +641,10 @@ export const arbUnsubackPacket: fc.Arbitrary<UnsubackPacket> = fc.record(
   {
     type: fc.constant(PacketType.UNSUBACK as typeof PacketType.UNSUBACK),
     packetId: arbPacketId,
-    reasonCodes: fc.option(fc.array(arbReasonCode, { minLength: 1, maxLength: 5 }), {
-      nil: undefined
-    }),
+    reasonCodes: fc.array(arbReasonCode, { minLength: 1, maxLength: 5 }),
     properties: arbUnsubackProperties
   },
-  { requiredKeys: ["type", "packetId"] }
+  { requiredKeys: ["type", "packetId", "reasonCodes"] }
 )
 
 /**
@@ -703,7 +720,7 @@ export const arbMqttPacket: fc.Arbitrary<MqttPacket> = fc.oneof(
  *     arbPublishPacket,
  *     arbChunkSplits(100),
  *     (packet, splits) => {
- *       const encoded = encodePacket(packet)
+ *       const encoded = encodePacket(packet, "5.0")
  *       const chunks = splitAtPositions(encoded, splits)
  *       // Test reassembly...
  *     }

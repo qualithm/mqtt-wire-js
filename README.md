@@ -118,6 +118,27 @@ writer
 const packet = writer.toUint8Array()
 ```
 
+`decodePacket` returns a Result for bytes a peer sent. It refuses a property in a packet the
+specification's table doesn't list it for, and a property value the specification forbids. Pass
+`{ sender: "client" }` in its options to check the rules that bind only a client too: no
+Subscription Identifier in PUBLISH. `encodePacket` throws an `EncodeError` (a `RangeError` with a
+stable `code`) for a packet the MQTT specification forbids sending, and writes nothing: a QoS 1 or 2
+PUBLISH with no packet identifier, an empty SUBSCRIBE or UNSUBSCRIBE, a 3.1.1 password with no
+username, a refusing CONNACK that reports a session, Maximum QoS 2 in a CONNACK, an AUTH on 3.1.1,
+or a 5.0 UNSUBACK with no reason codes. A number its field can't carry (too large, negative,
+fractional, or 0 where the specification forbids it) throws one too, with code `VALUE_OUT_OF_RANGE`
+and the field's name, instead of wrapping to another value. Pass `{ sender: "server" }` as its third
+argument to check the rules that bind only a server too: no Session Expiry Interval in DISCONNECT.
+`MqttWire` always does.
+
+```ts
+import { encodePacket, PacketType } from "@qualithm/mqtt-wire"
+
+const bytes = encodePacket({ type: PacketType.DISCONNECT, reasonCode: 0x8b }, "5.0", {
+  sender: "server"
+})
+```
+
 ### Acknowledge after delivery
 
 `onPublish` runs when a PUBLISH arrives, at every QoS. Within a connection, a QoS 2 message is
@@ -202,6 +223,10 @@ deadline off. The wire's timers never keep the process alive.
 Any packet other than CONNECT before it ends the session as a protocol error (0x82), with nothing
 sent back. A packet that arrives while `onConnect` is still running waits for it, and is handled
 only if the CONNECT is accepted.
+
+The keepalive window, 1.5 times the session's keepalive, restarts only when a whole packet arrives
+from the client. What the server sends and the bytes of an unfinished packet don't restart it, so a
+half-open connection times out however much you publish to it.
 
 A client's keepAlive of 0 turns keepalive off. Set `serverKeepAlive` (in seconds, an integer from 1
 to 65535) to hold every session to a keepalive: a CONNECT asking for 0 or for more gets this value

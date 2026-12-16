@@ -5,6 +5,7 @@
  */
 
 // Variable byte integer
+export { EncodeError, type EncodeErrorCode } from "./errors.js"
 export {
   decodeVariableByteInteger,
   encodeVariableByteInteger,

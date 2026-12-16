@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, it, type Mock, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vitest"
 
+import { EncodeError } from "../../../codec/errors.js"
 import { PacketType } from "../../../constants.js"
 import { decodePacket } from "../../../packets/decode.js"
 import { encodePacket } from "../../../packets/encode.js"
@@ -2343,9 +2344,8 @@ describe("MqttWire inbound QoS 2 and flow control", () => {
     return {
       type: PacketType.PUBLISH,
       topic: "t",
-      packetId,
+      ...(qos === 0 ? { qos } : { qos, packetId }),
       payload: new Uint8Array(1024),
-      qos,
       retain: false,
       dup
     }
@@ -2661,9 +2661,8 @@ describe("MqttWire inbound publishes across concurrent receive() calls", () => {
     return {
       type: PacketType.PUBLISH,
       topic: "t",
-      packetId,
+      ...(qos === 0 ? { qos } : { qos, packetId }),
       payload: new Uint8Array([1]),
-      qos,
       retain: false,
       dup
     }
@@ -4733,5 +4732,131 @@ describe("MqttWire refused publishes on MQTT 3.1.1", () => {
     ])
     expect(wire.isConnected).toBe(true)
     expect(onError).not.toHaveBeenCalled()
+  })
+})
+
+describe("MqttWire refuses packets a server must not send", () => {
+  it("keeps the session when disconnect() is given a session expiry interval [MQTT-3.14.2-2]", async () => {
+    const { wire, onSend } = createWire()
+    await receivePacket(wire, {
+      type: PacketType.CONNECT,
+      protocolVersion: "5.0",
+      clientId: "c",
+      cleanStart: true,
+      keepAlive: 0
+    })
+    onSend.mockClear()
+
+    await expect(wire.disconnect(0x00, { sessionExpiryInterval: 1 })).rejects.toThrow(EncodeError)
+    expect(wire.isConnected).toBe(true)
+    expect(onSend).not.toHaveBeenCalled()
+
+    await wire.disconnect()
+    expect(wire.connectionState).toBe("disconnected")
+  })
+})
+
+describe("MqttWire keepalive measures packets from the client [MQTT-3.1.2-22]", () => {
+  const PINGREQ = new Uint8Array([0xc0, 0x00])
+  const PUBLISH = encodePacket({
+    type: PacketType.PUBLISH,
+    topic: "t",
+    qos: 0,
+    retain: false,
+    dup: false,
+    payload: new Uint8Array(8)
+  })
+
+  /** A connected wire with a keepalive of one second, and the errors it reports. */
+  async function connected(
+    hooks: Partial<LifecycleHooks> = {}
+  ): Promise<{ wire: MqttWire; errors: Error[]; sent: Uint8Array[] }> {
+    const errors: Error[] = []
+    const { wire, sentPackets } = createWire({ onError: (error) => errors.push(error), ...hooks })
+    await connectClient(wire, { keepAlive: 1 })
+    return { wire, errors, sent: sentPackets }
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it("times out a client that only receives the server's publishes", async () => {
+    const { wire, errors, sent } = await connected()
+
+    for (let elapsed = 0; elapsed < 1_400; elapsed += 200) {
+      await wire.publish("t", new Uint8Array([1]))
+      await vi.advanceTimersByTimeAsync(200)
+    }
+    expect(wire.isConnected).toBe(true)
+    await vi.advanceTimersByTimeAsync(100)
+
+    expect(wire.connectionState).toBe("disconnected")
+    expect(errors).toEqual([expect.objectContaining({ reasonCode: 0x8d })])
+    expect([...sent[sent.length - 1]].slice(0, 3)).toEqual([0xe0, 0x01, 0x8d])
+  })
+
+  it("times out a client that sends bytes but never a whole packet", async () => {
+    const { wire, errors } = await connected()
+
+    for (const byte of PUBLISH.subarray(0, 3)) {
+      await wire.receive(new Uint8Array([byte]))
+      await vi.advanceTimersByTimeAsync(500)
+    }
+
+    expect(wire.connectionState).toBe("disconnected")
+    expect(errors).toEqual([expect.objectContaining({ reasonCode: 0x8d })])
+  })
+
+  it.each([
+    ["PINGREQ", PINGREQ],
+    ["PUBLISH", PUBLISH]
+  ])("keeps a client that sends a whole %s within each window", async (_name, bytes) => {
+    const { wire, errors } = await connected()
+
+    for (let i = 0; i < 5; i++) {
+      await vi.advanceTimersByTimeAsync(1_000)
+      await wire.receive(bytes.subarray(0, 1))
+      await wire.receive(bytes.subarray(1))
+    }
+
+    expect(wire.isConnected).toBe(true)
+    expect(errors).toEqual([])
+  })
+
+  it("counts a packet that waits behind a slow hook from when it arrived", async () => {
+    const { wire } = await connected({
+      onPublish: async () => new Promise((resolve) => setTimeout(resolve, 3_000))
+    })
+
+    void wire.receive(PUBLISH)
+    for (let i = 0; i < 3; i++) {
+      await vi.advanceTimersByTimeAsync(1_000)
+      void wire.receive(PINGREQ)
+    }
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(wire.isConnected).toBe(true)
+  })
+
+  it("closes once when the DISCONNECT is slow to send", async () => {
+    let sends = 0
+    const onSend = vi.fn(async (data: Uint8Array) => {
+      if (data[0] >> 4 === PacketType.DISCONNECT) {
+        sends++
+        await new Promise((resolve) => setTimeout(resolve, 4_000))
+      }
+    })
+    const { wire, errors } = await connected({ onSend })
+
+    await vi.advanceTimersByTimeAsync(10_000)
+
+    expect(wire.connectionState).toBe("disconnected")
+    expect(sends).toBe(1)
+    expect(errors).toHaveLength(1)
   })
 })
