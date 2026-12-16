@@ -4983,3 +4983,27 @@ describe("MqttWire reason codes for decode errors", () => {
     expect([...sentPackets[sentPackets.length - 1]]).toEqual([0xe0, 0x01, 0x82])
   })
 })
+
+describe.each(["3.1.1", "5.0"] as const)("MqttWire refuses forbidden fields on %s", (version) => {
+  const noProperties = version === "5.0" ? [0x00] : []
+
+  it.each([
+    ["SUBSCRIBE with options 0x03", 0x82, [0, 1, ...noProperties, 0, 1, 0x74, 0x03], 0x81],
+    ["QoS 1 PUBLISH with packet identifier 0", 0x32, [0, 1, 0x74, 0, 0, ...noProperties], 0x82]
+  ])("closes for a %s and acknowledges nothing", async (_name, header, body, reasonCode) => {
+    const onSubscribe = vi.fn()
+    const onPublish = vi.fn()
+    const { wire, sentPackets } = createWire({ onSubscribe, onPublish })
+    await connectClient(wire, { protocolVersion: version })
+    sentPackets.length = 0
+
+    await wire.receive(new Uint8Array([header, body.length, ...body]))
+
+    expect(wire.connectionState).toBe("disconnected")
+    expect(onSubscribe).not.toHaveBeenCalled()
+    expect(onPublish).not.toHaveBeenCalled()
+    expect(sentPackets.map((bytes) => [...bytes])).toEqual(
+      version === "5.0" ? [[0xe0, 0x01, reasonCode]] : []
+    )
+  })
+})
