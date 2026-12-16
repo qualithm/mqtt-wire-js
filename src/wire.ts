@@ -271,7 +271,15 @@ function resolveOptions(options: MqttWireOptions): ResolvedWireOptions {
   const set = Object.fromEntries(
     (Object.entries(options) as [string, unknown][]).filter(([, value]) => value !== undefined)
   ) as MqttWireOptions
-  const resolved = { ...DEFAULT_WIRE_OPTIONS, ...set }
+  const resolved = {
+    ...DEFAULT_WIRE_OPTIONS,
+    // A packet the server chose to accept always fits in the queue.
+    maximumQueuedBytes: Math.max(
+      DEFAULT_WIRE_OPTIONS.maximumQueuedBytes,
+      set.maximumPacketSize ?? 0
+    ),
+    ...set
+  }
   const { serverKeepAlive } = resolved
   if (
     serverKeepAlive !== undefined &&
@@ -282,6 +290,7 @@ function resolveOptions(options: MqttWireOptions): ResolvedWireOptions {
     )
   }
   checkLimit("maximumPacketSize", resolved.maximumPacketSize, 1)
+  checkLimit("maximumQueuedBytes", resolved.maximumQueuedBytes, 1)
   checkLimit("topicAliasMaximum", resolved.topicAliasMaximum ?? 0, 0)
   checkLimit("maximumUserProperties", resolved.maximumUserProperties, 0)
   checkLimit("maximumPropertyBytes", resolved.maximumPropertyBytes, 0)
@@ -505,6 +514,8 @@ export class MqttWire {
   private receiveChain: Promise<void> = Promise.resolve()
   /** `receive()` calls of this session not yet settled. */
   private receivesInFlight = 0
+  /** Bytes in `receive()` calls waiting behind an earlier one. */
+  private waitingBytes = 0
   /** The server's Receive Maximum for inbound publishes. */
   private readonly serverReceiveMaximum: number
   /** What the server told this session's client it accepts; enforced on its publishes. */
@@ -591,6 +602,15 @@ export class MqttWire {
     return this._clientId
   }
 
+  /**
+   * Bytes from the client waiting in memory behind a `receive()` call that a
+   * hook is holding up. A transport can stop reading while this is high, which
+   * slows the client down instead of reaching `maximumQueuedBytes`.
+   */
+  get queuedBytes(): number {
+    return this.waitingBytes
+  }
+
   // ---------------------------------------------------------------------------
   // Receive Data
   // ---------------------------------------------------------------------------
@@ -606,7 +626,9 @@ export class MqttWire {
    * a hook waits for it, so overlapping calls are processed in arrival order
    * and `void wire.receive(chunk)` per transport chunk is safe. The returned
    * promise settles once this chunk's frames are handled; a call that
-   * rejects doesn't hold up later ones.
+   * rejects doesn't hold up later ones. Once the waiting chunks hold more than
+   * `maximumQueuedBytes`, the session ends with 0x97 (Quota exceeded) and they
+   * are dropped.
    *
    * Resolves even when a hook throws: the error goes to `onError`, the
    * session ends (DISCONNECT 0x80 on 5.0) and `onDisconnect` runs with it.
@@ -622,16 +644,30 @@ export class MqttWire {
     if (this.arrivals.push(data)) {
       this.lastActivity = Date.now()
     }
+    const waits = this.receivesInFlight > 0
+    if (waits && !this.isClosed()) {
+      if (this.waitingBytes + data.length > this.options.maximumQueuedBytes) {
+        await this.handleProtocolError(
+          new ProtocolError(
+            `input queued behind a hook exceeds ${String(this.options.maximumQueuedBytes)} bytes`,
+            0x97,
+            "QUOTA_EXCEEDED"
+          )
+        )
+        return
+      }
+      this.waitingBytes += data.length
+    }
     // With no call in flight, start at once, so the chunk's handling begins
     // before this returns, as it did before calls were serialized.
-    const queued =
-      this.receivesInFlight === 0
-        ? this.receiveNow(data)
-        : this.afterEarlierReceives().then(async () => {
-            if (generation === this.generation) {
-              await this.receiveNow(data)
-            }
-          })
+    const queued = waits
+      ? this.afterEarlierReceives().then(async () => {
+          if (generation === this.generation) {
+            this.waitingBytes = Math.max(0, this.waitingBytes - data.length)
+            await this.receiveNow(data)
+          }
+        })
+      : this.receiveNow(data)
     this.receivesInFlight += 1
     const run = queued.finally(() => {
       if (generation === this.generation) {
@@ -2124,6 +2160,7 @@ export class MqttWire {
     this.connackSend = null
     this.receiveChain = Promise.resolve()
     this.receivesInFlight = 0
+    this.waitingBytes = 0
     this._clientId = null
     this.state = "awaiting-connect"
   }
