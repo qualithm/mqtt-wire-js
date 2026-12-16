@@ -758,12 +758,13 @@ export type EncodeOptions = {
  * Encode an MQTT packet to binary format.
  *
  * @param packet - The packet to encode
- * @param version - Protocol version (default: "5.0")
+ * @param version - Protocol version. A CONNECT is always encoded at its own
+ *   `protocolVersion`; any other packet defaults to "5.0", so pass the session's version
  * @param options - Who sends the packet, for the rules that bind one side
  * @returns Encoded packet bytes
  * @throws {EncodeError} when the packet is one the specification forbids sending, such as a
  *   QoS 1 or 2 PUBLISH with no packet identifier or an empty SUBSCRIBE, or a number isn't an
- *   integer its field can carry
+ *   integer its field can carry, or `version` disagrees with a CONNECT's `protocolVersion`
  *
  * @example
  * ```ts
@@ -774,16 +775,21 @@ export type EncodeOptions = {
  *   cleanStart: true,
  *   keepAlive: 60
  * }
- * const bytes = encodePacket(packet, "5.0")
+ * const bytes = encodePacket(packet)
  * ```
  */
 export function encodePacket(
   packet: MqttPacket,
-  version: ProtocolVersion = "5.0",
+  version: ProtocolVersion = packet.type === PacketType.CONNECT ? packet.protocolVersion : "5.0",
   options: EncodeOptions = {}
 ): Uint8Array {
   switch (packet.type) {
     case PacketType.CONNECT:
+      requirePacket(
+        version === packet.protocolVersion,
+        `connect protocol version ${packet.protocolVersion} can't be encoded as ${version}`,
+        "§3.1.2.2"
+      )
       return encodeConnect(packet, version)
     case PacketType.CONNACK:
       return encodeConnack(packet, version)

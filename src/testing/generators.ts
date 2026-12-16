@@ -8,9 +8,9 @@
  *
  * fc.assert(
  *   fc.property(arbPublishPacket, (packet) => {
- *     const encoded = encodePacket(packet)
- *     const decoded = decodePacket(encoded)
- *     return decoded.ok && deepEqual(decoded.value, packet)
+ *     const encoded = encodePacket(packet, "5.0")
+ *     const decoded = decodePacket(encoded, "5.0")
+ *     return decoded.ok && deepEqual(decoded.value.packet, packet)
  *   })
  * )
  * ```
@@ -453,7 +453,21 @@ export const arbWillMessage: fc.Arbitrary<WillMessage> = fc.record(
 // -----------------------------------------------------------------------------
 
 /**
- * Arbitrary for CONNECT packets.
+ * `packet` as a 3.1.1 CONNECT can carry it: no properties, and a password only
+ * with a username [MQTT-3.1.2-22].
+ */
+function asConnect311(packet: ConnectPacket): ConnectPacket {
+  return {
+    ...packet,
+    password: packet.username === undefined ? undefined : packet.password,
+    will: packet.will && { ...packet.will, properties: undefined },
+    properties: undefined
+  }
+}
+
+/**
+ * Arbitrary for CONNECT packets, at both versions. A 3.1.1 one carries only
+ * what 3.1.1 can.
  */
 export const arbConnectPacket: fc.Arbitrary<ConnectPacket> = fc
   .record(
@@ -470,12 +484,7 @@ export const arbConnectPacket: fc.Arbitrary<ConnectPacket> = fc
     },
     { requiredKeys: ["type", "protocolVersion", "clientId", "cleanStart", "keepAlive"] }
   )
-  // 3.1.1 allows a password only with a username [MQTT-3.1.2-22]
-  .map((packet) =>
-    packet.protocolVersion === "3.1.1" && packet.username === undefined
-      ? { ...packet, password: undefined }
-      : packet
-  )
+  .map((packet) => (packet.protocolVersion === "5.0" ? packet : asConnect311(packet)))
 
 /**
  * Arbitrary for CONNACK packets.
@@ -711,7 +720,7 @@ export const arbMqttPacket: fc.Arbitrary<MqttPacket> = fc.oneof(
  *     arbPublishPacket,
  *     arbChunkSplits(100),
  *     (packet, splits) => {
- *       const encoded = encodePacket(packet)
+ *       const encoded = encodePacket(packet, "5.0")
  *       const chunks = splitAtPositions(encoded, splits)
  *       // Test reassembly...
  *     }

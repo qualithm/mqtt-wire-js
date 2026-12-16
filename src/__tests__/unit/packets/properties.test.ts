@@ -3,7 +3,12 @@ import { describe, expect, it } from "vitest"
 
 import { decodePacket } from "../../../packets/decode"
 import { encodePacket } from "../../../packets/encode"
-import { arbMqttPacket, arbMutations, arbProtocolVersion } from "../../../testing/generators"
+import {
+  arbConnectPacket,
+  arbMqttPacket,
+  arbMutations,
+  arbProtocolVersion
+} from "../../../testing/generators"
 import type { DecodeErrorCode, DecodeResult } from "../../../types"
 
 const CODES: ReadonlySet<DecodeErrorCode> = new Set([
@@ -37,17 +42,49 @@ function expectTypedOutcome(result: DecodeResult<unknown>): void {
   }
 }
 
+/**
+ * `value` with what the wire can't tell apart removed: unset fields, empty user properties and
+ * an empty property block.
+ */
+function normalize(value: unknown): unknown {
+  if (value instanceof Uint8Array || typeof value !== "object" || value === null) {
+    return value
+  }
+  if (Array.isArray(value)) {
+    return value.map(normalize)
+  }
+  const entries = Object.entries(value)
+    .map(([key, field]) => [key, normalize(field)] as const)
+    .filter(
+      ([key, field]) =>
+        field !== undefined &&
+        !(key === "userProperties" && (field as unknown[]).length === 0) &&
+        !(key === "properties" && Object.keys(field as object).length === 0)
+    )
+  return Object.fromEntries(entries)
+}
+
 describe("packet decoder properties", () => {
   it("decodes what it encodes", () => {
     fc.assert(
       fc.property(arbMqttPacket, (packet) => {
-        const bytes = encodePacket(packet, "5.0")
+        const bytes = encodePacket(packet)
         const decoded = decodePacket(bytes, "5.0")
         expect(decoded.ok).toBe(true)
         if (decoded.ok) {
           expect(decoded.value.bytesRead).toBe(bytes.length)
-          expect(encodePacket(decoded.value.packet, "5.0")).toEqual(bytes)
+          expect(encodePacket(decoded.value.packet)).toEqual(bytes)
         }
+      }),
+      replay()
+    )
+  })
+
+  it("round-trips every CONNECT at its own version", () => {
+    fc.assert(
+      fc.property(arbConnectPacket, (packet) => {
+        const decoded = decodePacket(encodePacket(packet), "5.0")
+        expect(decoded.ok && normalize(decoded.value.packet)).toEqual(normalize(packet))
       }),
       replay()
     )
@@ -65,7 +102,7 @@ describe("packet decoder properties", () => {
   it("answers a mutated valid packet with a packet or a typed decode error, never a throw", () => {
     fc.assert(
       fc.property(arbMqttPacket, arbMutations(4), (packet, mutate) => {
-        expectTypedOutcome(decodePacket(mutate(encodePacket(packet, "5.0")), "5.0"))
+        expectTypedOutcome(decodePacket(mutate(encodePacket(packet)), "5.0"))
       }),
       replay()
     )
