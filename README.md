@@ -181,6 +181,48 @@ filter.
 On MQTT 5.0 the packet your hook gets leaves the malformed filters out. Answer the ones in it, and
 the wire puts 0x8F in the others' places.
 
+### Take over an existing session
+
+When a client connects with a client ID that is already connected, the server must disconnect the
+existing client. A device that loses its route and reconnects does this while its old socket still
+looks open. Each wire sees only its own connection, so this part is yours: keep the wire for each
+client ID, and call `takeover()` on the old one before you accept the new one.
+
+```ts
+const sessions = new Map<string, MqttWire>()
+
+function serve(socket: net.Socket): void {
+  let clientId: string | undefined
+  const wire = new MqttWire({
+    onSend: (data) => {
+      socket.write(data)
+    },
+    onConnect: async (connect) => {
+      // Authenticate the client first, so a stranger can't end someone's session.
+      const existing = sessions.get(connect.clientId)
+      clientId = connect.clientId
+      sessions.set(clientId, wire)
+      await existing?.takeover()
+      return { type: PacketType.CONNACK, sessionPresent: false, reasonCode: 0x00 }
+    },
+    onDisconnect: (packet, reason) => {
+      // reason is a SessionTakenOverError after a takeover
+      if (clientId !== undefined && sessions.get(clientId) === wire) {
+        sessions.delete(clientId)
+      }
+      socket.end()
+    }
+  })
+  socket.on("data", (chunk) => void wire.receive(chunk))
+  socket.on("close", () => wire.reset())
+}
+```
+
+`takeover()` sends DISCONNECT 0x8E (Session taken over) on MQTT 5.0 and only closes on 3.1.1, then
+runs the old wire's `onDisconnect`. It waits at most `closeTimeoutMs` for a dead socket to take the
+DISCONNECT. The client didn't disconnect itself, so publish its will as for any lost connection.
+With more than one server process, the process that holds the old connection has to make the call.
+
 ### Subscription Identifiers
 
 An MQTT 5.0 client may give a SUBSCRIBE an identifier, and the server must put it on every PUBLISH

@@ -197,5 +197,6 @@ export {
   PacketTooLargeError,
   ProtocolError,
   ReceiveMaximumExceededError,
+  SessionTakenOverError,
   StateError
 } from "./wire.js"
