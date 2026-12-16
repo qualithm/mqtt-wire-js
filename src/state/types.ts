@@ -307,9 +307,23 @@ export type LifecycleHooks = {
  * Options for MqttWire (server-side).
  */
 export type MqttWireOptions = {
-  /** Maximum packet size to accept */
+  /**
+   * The largest packet, in bytes, the server accepts. A larger one ends the
+   * session with 0x95 (Packet too large). An accepting 5.0 CONNACK advertises
+   * it; `onConnect` may advertise a smaller Maximum Packet Size, which the wire
+   * sends but doesn't enforce. A positive integer or `Infinity`; the
+   * constructor throws a `RangeError` otherwise. Default: the protocol's limit.
+   */
   readonly maximumPacketSize?: number
-  /** Topic alias maximum (client → server) */
+  /**
+   * The highest topic alias the server accepts in a PUBLISH from the client;
+   * the client's own Topic Alias Maximum, from its CONNECT, governs the aliases
+   * the server sends. A PUBLISH above it ends the session with DISCONNECT 0x94
+   * (Topic Alias invalid). An accepting 5.0 CONNACK advertises it, and
+   * `onConnect` may advertise less. Left unset, a Topic Alias Maximum that
+   * `onConnect` advertises is enforced as it is, and aliases are off when it
+   * advertises none. A non-negative integer; 0 turns aliases off.
+   */
   readonly topicAliasMaximum?: number
   /** Keepalive timeout multiplier (default 1.5 per spec) */
   readonly keepAliveMultiplier?: number
@@ -333,17 +347,27 @@ export type MqttWireOptions = {
    * The most QoS 1 and QoS 2 publishes the client may have unacknowledged at
    * once: QoS 1 messages awaiting their PUBACK plus QoS 2 packet identifiers
    * awaiting PUBREL. A PUBLISH beyond it ends the session with DISCONNECT 0x93
-   * (Receive maximum exceeded). Advertise the same value as the CONNACK's
-   * `receiveMaximum` property so clients stay within it. 1 to 65535; default
-   * 65535.
+   * (Receive maximum exceeded). An accepting 5.0 CONNACK advertises it, and
+   * `onConnect` may advertise less, which the wire then enforces. 1 to 65535;
+   * default 65535.
    */
   readonly receiveMaximum?: number
   /**
    * The highest QoS the server accepts on an inbound PUBLISH. A PUBLISH above
-   * it ends the session with DISCONNECT 0x9B (QoS not supported). Advertise
-   * the same value as the CONNACK's `maximumQoS` property. Default 2.
+   * it ends the session with DISCONNECT 0x9B (QoS not supported), and a 5.0
+   * CONNECT whose will is above it is refused with the same code. An accepting
+   * 5.0 CONNACK advertises it, and `onConnect` may advertise less, which the
+   * wire then enforces. Default 2.
    */
   readonly maximumQoS?: QoS
+  /**
+   * Whether the server accepts retained messages. When false, a PUBLISH with
+   * the retain flag ends the session with DISCONNECT 0x9A (Retain not
+   * supported), and a 5.0 CONNECT with a retained will is refused with the same
+   * code. An accepting 5.0 CONNACK advertises it, and `onConnect` may advertise
+   * false where this is true, which the wire then enforces. Default true.
+   */
+  readonly retainAvailable?: boolean
   /**
    * How long, in milliseconds, a session that `disconnect()` or an error is
    * closing waits for `onSend` to take its final DISCONNECT before it ends
@@ -439,17 +463,20 @@ export type MqttWireOptions = {
 export type PingLimitAction = "drop" | "disconnect"
 
 /**
- * Default options.
+ * Default options. `serverKeepAlive` and `topicAliasMaximum` have none: leaving
+ * one unset has a meaning of its own.
  */
-export const DEFAULT_WIRE_OPTIONS: Required<Omit<MqttWireOptions, "serverKeepAlive">> = {
+export const DEFAULT_WIRE_OPTIONS: Required<
+  Omit<MqttWireOptions, "serverKeepAlive" | "topicAliasMaximum">
+> = {
   maximumPacketSize: 268435455, // MAX_VARIABLE_BYTE_INTEGER
-  topicAliasMaximum: 0,
   keepAliveMultiplier: 1.5,
   retryInterval: 5000,
   maxRetries: 3,
   pubackAfterDelivery: false,
   receiveMaximum: 65535,
   maximumQoS: 2,
+  retainAvailable: true,
   closeTimeoutMs: 5000,
   connectTimeoutMs: 10_000,
   maximumUserProperties: Number.POSITIVE_INFINITY,
