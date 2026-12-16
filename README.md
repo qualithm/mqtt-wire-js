@@ -162,6 +162,20 @@ it reconnects, so on 3.1.1 a refusal ends the session like a throw: no acknowled
 DISCONNECT, and `onError` and `onDisconnect` get a `ProtocolError` with the outcome's reason code.
 Close the transport in `onDisconnect` so the client reconnects and resends.
 
+A message that would be refused every time would then have a 3.1.1 client reconnect and resend it
+for ever. The outcome's `mqtt311` field chooses what a refusal does there; MQTT 5.0 ignores it:
+
+| `mqtt311`           | On MQTT 3.1.1                                 | Use it for                                 |
+| ------------------- | --------------------------------------------- | ------------------------------------------ |
+| `"close"` (default) | Closes the connection with no acknowledgement | A failure that may pass, such as an outage |
+| `"ack"`             | Sends PUBACK or PUBREC, and drops the message | A permanent one, such as a forbidden topic |
+| `"withhold"`        | Sends nothing and keeps the session           | A message to have again on reconnect       |
+
+```ts
+const onPublish: OnPublishHook = (packet) =>
+  isAllowed(packet.topic) ? store(packet) : { reasonCode: 0x90, mqtt311: "ack" }
+```
+
 ```ts
 const wire = new MqttWire(hooks, { pubackAfterDelivery: true })
 ```
@@ -296,6 +310,26 @@ const wire = new MqttWire(hooks, {
   maximumUserProperties: 8,
   maximumPropertyBytes: 4096,
   maximumSubscriptionsPerPacket: 8
+})
+```
+
+### Bound queued input
+
+The wire handles one chunk at a time, so what arrives while a hook is running waits in memory. It
+holds at most `maximumQueuedBytes` (16 MiB by default, or `maximumPacketSize` when you set that
+higher). More than that ends the session with DISCONNECT 0x97 (Quota exceeded) on MQTT 5.0, and a
+plain close otherwise, and drops what was waiting. `onError` gets a `ProtocolError` with code
+`QUOTA_EXCEEDED`.
+
+To slow a client down instead, stop reading from the transport while `queuedBytes` is high:
+
+```ts
+socket.on("data", (chunk) => {
+  const handled = wire.receive(chunk)
+  if (wire.queuedBytes > 1024 * 1024) {
+    socket.pause()
+    void handled.finally(() => socket.resume())
+  }
 })
 ```
 
@@ -526,6 +560,26 @@ if (result.ok) {
 } else {
   console.error(`[${result.error.code}] ${result.error.message}`)
 }
+```
+
+### Test code that uses MQTT Wire
+
+`@qualithm/mqtt-wire/testing` has packet builders, fixtures and a `TestHarness`, and needs nothing
+else installed:
+
+```typescript
+import { createTestHarness } from "@qualithm/mqtt-wire/testing"
+```
+
+The [fast-check](https://fast-check.dev/) generators have their own entry point. `fast-check` is an
+optional peer dependency, so install it to use them:
+
+```bash
+npm install --save-dev fast-check
+```
+
+```typescript
+import { arbMqttPacketFor } from "@qualithm/mqtt-wire/testing/generators"
 ```
 
 ## API Reference

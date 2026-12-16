@@ -328,10 +328,13 @@ jobs:
       - run: deno run -A npm:vitest run src/__tests__/unit
       - run: deno --version
 
+  # Uses the package as its consumers get it: the script packs the build,
+  # installs the tarball into an empty project, and imports and type-checks
+  # every `exports` entry by package name.
   validate-runtime:
     name: Validate Runtime Exports
     needs: changes
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.is-main == 'true'
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.reuse != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

@@ -198,6 +198,20 @@ export type PublishOutcome = {
   readonly reasonCode: PubackReasonCode
   /** Human-readable reason, sent as the PUBACK's or PUBREC's reason string (5.0) */
   readonly reasonString?: string
+  /**
+   * What a failure `reasonCode` does on MQTT 3.1.1, whose PUBACK and PUBREC
+   * can't carry it. MQTT 5.0 ignores this, and so does a success.
+   *
+   * - `"close"` (the default) ends the session with no acknowledgement, so the
+   *   client resends the message when it reconnects. For a failure that may
+   *   pass, such as a broker that is busy.
+   * - `"ack"` acknowledges the message and drops it. For one that would fail
+   *   every time, such as a topic the client may not use, which `"close"` would
+   *   have the client reconnect and resend for ever.
+   * - `"withhold"` sends nothing and keeps the session, so the client resends
+   *   the message only when it next reconnects.
+   */
+  readonly mqtt311?: "close" | "ack" | "withhold"
 }
 
 /**
@@ -218,7 +232,9 @@ export type PublishOutcome = {
  * has no PUBACK or PUBREC reason code, and a 3.1.1 client resends only after
  * it reconnects, so there a failure outcome ends the session like a throw:
  * no acknowledgement, no DISCONNECT, and `onError` and `onDisconnect` get a
- * `ProtocolError` carrying the outcome's reason code. Outside `pubackAfterDelivery` the
+ * `ProtocolError` carrying the outcome's reason code. Set the outcome's
+ * `mqtt311` to `"ack"` to acknowledge and drop the message there instead, or to
+ * `"withhold"` to send nothing and keep the session. Outside `pubackAfterDelivery` the
  * acknowledgement goes out first; outside `pubackAfterDelivery`, and for QoS
  * 0, a returned outcome is ignored.
  * The packet's topic is already resolved from topic alias if applicable, and
@@ -320,6 +336,17 @@ export type MqttWireOptions = {
    * constructor throws a `RangeError` otherwise. Default: the protocol's limit.
    */
   readonly maximumPacketSize?: number
+  /**
+   * The most bytes `receive()` holds behind an earlier call that is still
+   * waiting on a hook. Over it, the session ends with DISCONNECT 0x97 (Quota
+   * exceeded) on a connected MQTT 5.0 session, and closes otherwise, and the
+   * waiting bytes are dropped, so a client that keeps sending while a hook is
+   * slow can't grow memory without limit. Read `queuedBytes` to pause the
+   * transport before that. A positive integer or `Infinity`; the constructor
+   * throws a `RangeError` otherwise. Default 16 MiB, or `maximumPacketSize` when
+   * that is set higher.
+   */
+  readonly maximumQueuedBytes?: number
   /**
    * The highest topic alias the server accepts in a PUBLISH from the client;
    * the client's own Topic Alias Maximum, from its CONNECT, governs the aliases
@@ -475,6 +502,7 @@ export const DEFAULT_WIRE_OPTIONS: Required<
   Omit<MqttWireOptions, "serverKeepAlive" | "topicAliasMaximum">
 > = {
   maximumPacketSize: 268435455, // MAX_VARIABLE_BYTE_INTEGER
+  maximumQueuedBytes: 16 * 1024 * 1024,
   keepAliveMultiplier: 1.5,
   retryInterval: 5000,
   maxRetries: 3,

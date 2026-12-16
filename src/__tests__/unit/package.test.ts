@@ -4,12 +4,13 @@
 
 import { readdirSync, readFileSync } from "node:fs"
 import { builtinModules } from "node:module"
-import { join, relative } from "node:path"
+import { dirname, join, relative } from "node:path"
 
 import { describe, expect, it } from "vitest"
 
 const root = join(import.meta.dirname, "..", "..", "..")
 const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
+  exports: Record<string, { import: string }>
   dependencies?: Record<string, string>
   peerDependencies?: Record<string, string>
   peerDependenciesMeta?: Record<string, { optional?: boolean }>
@@ -27,13 +28,29 @@ const publishedSources = (): string[] => {
     .map((file) => join(src, file))
 }
 
-const bareImports = (file: string): string[] => {
+/** The modules `file` loads at runtime. */
+const runtimeImports = (file: string): string[] => {
   const text = readFileSync(file, "utf8")
-  const specifiers = [...text.matchAll(/^\s*(?:import|export)\b[^"']*?from\s+["']([^"']+)["']/gm)]
+  return [...text.matchAll(/^\s*(?:import|export)\b[^"']*?from\s+["']([^"']+)["']/gm)]
     .filter((match) => !match[0].trimStart().startsWith("import type"))
     .filter((match) => !match[0].trimStart().startsWith("export type"))
     .map((match) => match[1])
-  return specifiers.filter((specifier) => !specifier.startsWith("."))
+}
+
+const bareImports = (file: string): string[] =>
+  runtimeImports(file).filter((specifier) => !specifier.startsWith("."))
+
+/** `entry` and every source file it loads, directly or not. */
+const reachableSources = (entry: string): string[] => {
+  const reached = new Set([entry])
+  for (const file of reached) {
+    for (const specifier of runtimeImports(file)) {
+      if (specifier.startsWith(".")) {
+        reached.add(join(dirname(file), specifier.replace(/\.js$/, ".ts")))
+      }
+    }
+  }
+  return [...reached]
 }
 
 describe("package manifest", () => {
@@ -53,8 +70,17 @@ describe("package manifest", () => {
     expect(undeclared).toEqual([])
   })
 
-  it("makes fast-check a required peer, so installing the package installs it", () => {
+  it("needs fast-check only for the generators, so it is an optional peer", () => {
     expect(manifest.peerDependencies?.["fast-check"]).toBeDefined()
-    expect(manifest.peerDependenciesMeta?.["fast-check"]?.optional).not.toBe(true)
+    expect(manifest.peerDependenciesMeta?.["fast-check"]?.optional).toBe(true)
+
+    const needing = Object.keys(manifest.exports).filter((entry) => {
+      const source = manifest.exports[entry].import.replace(/^\.\/dist\/(.*)\.js$/, "src/$1.ts")
+      return reachableSources(join(root, source))
+        .flatMap(bareImports)
+        .map(packageName)
+        .includes("fast-check")
+    })
+    expect(needing).toEqual(["./testing/generators"])
   })
 })

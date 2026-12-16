@@ -24,7 +24,8 @@ import {
   DEFAULT_WIRE_OPTIONS,
   type LifecycleHooks,
   type MqttWireOptions,
-  type OnPublishHook
+  type OnPublishHook,
+  type PublishOutcome
 } from "../../../state/types.js"
 import type { QoS, ReasonCode } from "../../../types.js"
 import {
@@ -5750,5 +5751,239 @@ describe("MqttWire error codes", () => {
       undefined,
       expect.objectContaining({ code, reasonCode: 0x87 })
     )
+  })
+})
+
+describe("MqttWire queued input", () => {
+  const PUBLISH = encodePacket({
+    type: PacketType.PUBLISH,
+    topic: "t",
+    qos: 0,
+    retain: false,
+    dup: false,
+    payload: new Uint8Array(96)
+  })
+
+  /** A connected wire whose onPublish waits until released. */
+  async function held(
+    version: "3.1.1" | "5.0",
+    options: MqttWireOptions
+  ): Promise<{
+    wire: MqttWire
+    release: () => void
+    onPublish: Mock
+    onError: Mock
+    onDisconnect: Mock
+    sentPackets: Uint8Array[]
+  }> {
+    let release: () => void = () => undefined
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const onPublish = vi.fn(async () => gate)
+    const onError = vi.fn()
+    const onDisconnect = vi.fn()
+    const { wire, sentPackets } = createWire({ onPublish, onError, onDisconnect }, options)
+    await connectClient(wire, { protocolVersion: version })
+    sentPackets.length = 0
+    return { wire, release, onPublish, onError, onDisconnect, sentPackets }
+  }
+
+  it.each([
+    ["5.0", [[0xe0, 0x01, 0x97]]],
+    ["3.1.1", []]
+  ] as const)("ends a %s session past maximumQueuedBytes and drops it", async (version, sent) => {
+    const { wire, release, onPublish, onError, onDisconnect, sentPackets } = await held(version, {
+      maximumQueuedBytes: PUBLISH.length * 2
+    })
+
+    const calls = [1, 2, 3].map(async () => wire.receive(PUBLISH))
+    expect(wire.queuedBytes).toBe(PUBLISH.length * 2)
+    expect(wire.isConnected).toBe(true)
+    calls.push(wire.receive(PUBLISH))
+    await Promise.all(calls.slice(1))
+
+    expect(wire.connectionState).toBe("disconnected")
+    expect(wire.queuedBytes).toBe(0)
+    expect(sentPackets.map((bytes) => [...bytes])).toEqual(sent)
+    expect(onError).toHaveBeenCalledTimes(1)
+    expect(onError).toHaveBeenCalledWith(
+      expect.objectContaining({ reasonCode: 0x97, code: "QUOTA_EXCEEDED" })
+    )
+    expect(onDisconnect).toHaveBeenCalledTimes(1)
+
+    release()
+    await Promise.all(calls)
+    expect(onPublish).toHaveBeenCalledTimes(1)
+  })
+
+  it("handles what waited, in order, when it stays within the bound", async () => {
+    const { wire, release, onPublish } = await held("5.0", {
+      maximumQueuedBytes: PUBLISH.length * 2
+    })
+    const calls = [1, 2, 3].map(async () => wire.receive(PUBLISH))
+    release()
+    await Promise.all(calls)
+
+    expect(onPublish).toHaveBeenCalledTimes(3)
+    expect(wire.queuedBytes).toBe(0)
+    expect(wire.isConnected).toBe(true)
+  })
+
+  it("doesn't count a chunk that nothing holds up", async () => {
+    const { wire, release, onPublish } = await held("5.0", { maximumQueuedBytes: 1 })
+    release()
+    await wire.receive(PUBLISH)
+    expect(onPublish).toHaveBeenCalledTimes(1)
+    expect(wire.isConnected).toBe(true)
+  })
+
+  it("forgets the count on reset()", async () => {
+    const { wire, release } = await held("5.0", {})
+    const calls = [1, 2].map(async () => wire.receive(PUBLISH))
+    expect(wire.queuedBytes).toBe(PUBLISH.length)
+    wire.reset()
+    expect(wire.queuedBytes).toBe(0)
+    release()
+    await Promise.all(calls)
+    expect(wire.queuedBytes).toBe(0)
+  })
+
+  it("holds 16 MiB by default, or a larger maximumPacketSize", () => {
+    const bound = (options: MqttWireOptions): number =>
+      (createWire({}, options).wire as unknown as { options: { maximumQueuedBytes: number } })
+        .options.maximumQueuedBytes
+    expect(bound({})).toBe(16 * 1024 * 1024)
+    expect(bound({ maximumPacketSize: 1024 })).toBe(16 * 1024 * 1024)
+    expect(bound({ maximumPacketSize: 32 * 1024 * 1024 })).toBe(32 * 1024 * 1024)
+    expect(bound({ maximumQueuedBytes: 100 })).toBe(100)
+    expect(() => bound({ maximumQueuedBytes: 0 })).toThrow(RangeError)
+  })
+})
+
+describe("MqttWire PublishOutcome.mqtt311", () => {
+  /** A connected wire that refuses every publish, and the bytes it sends after CONNACK. */
+  async function refusing(
+    version: "3.1.1" | "5.0",
+    mqtt311?: PublishOutcome["mqtt311"]
+  ): Promise<{ wire: MqttWire; onPublish: Mock; sent: () => number[][] }> {
+    const onPublish = vi.fn(() => ({ reasonCode: 0x90 as const, mqtt311 }))
+    const { wire, sentPackets } = createWire({ onPublish }, { pubackAfterDelivery: true })
+    await connectClient(wire, { protocolVersion: version })
+    sentPackets.length = 0
+    return { wire, onPublish, sent: () => sentPackets.map((bytes) => [...bytes]) }
+  }
+
+  function inbound(qos: 1 | 2, dup = false): PublishPacket {
+    return {
+      type: PacketType.PUBLISH,
+      topic: "t",
+      qos,
+      packetId: 1,
+      retain: false,
+      dup,
+      payload: new Uint8Array()
+    }
+  }
+
+  const ACKS = [
+    [1, [0x40, 0x02, 0x00, 0x01]],
+    [2, [0x50, 0x02, 0x00, 0x01]]
+  ] as const
+
+  it.each(ACKS)("closes at QoS %i by default, with no acknowledgement", async (qos) => {
+    for (const mqtt311 of [undefined, "close"] as const) {
+      const { wire, sent } = await refusing("3.1.1", mqtt311)
+      await receivePacket(wire, inbound(qos), "3.1.1")
+      expect(sent()).toEqual([])
+      expect(wire.connectionState).toBe("disconnected")
+    }
+  })
+
+  it.each(ACKS)('acknowledges at QoS %i for "ack" and keeps the session', async (qos, ack) => {
+    const { wire, sent } = await refusing("3.1.1", "ack")
+    await receivePacket(wire, inbound(qos), "3.1.1")
+    expect(sent()).toEqual([ack])
+    expect(wire.isConnected).toBe(true)
+  })
+
+  it("finishes the QoS 2 flow it acknowledged, delivering the message once", async () => {
+    const { wire, onPublish, sent } = await refusing("3.1.1", "ack")
+    await receivePacket(wire, inbound(2), "3.1.1")
+    await receivePacket(wire, inbound(2, true), "3.1.1")
+    await receivePacket(wire, { type: PacketType.PUBREL, packetId: 1 }, "3.1.1")
+    expect(onPublish).toHaveBeenCalledTimes(1)
+    expect(sent()).toEqual([
+      [0x50, 0x02, 0x00, 0x01],
+      [0x50, 0x02, 0x00, 0x01],
+      [0x70, 0x02, 0x00, 0x01]
+    ])
+  })
+
+  it.each(ACKS)('sends nothing at QoS %i for "withhold" and keeps the session', async (qos) => {
+    const { wire, onPublish, sent } = await refusing("3.1.1", "withhold")
+    await receivePacket(wire, inbound(qos), "3.1.1")
+    expect(sent()).toEqual([])
+    expect(wire.isConnected).toBe(true)
+
+    // Nothing is remembered, so a resend is delivered again
+    await receivePacket(wire, inbound(qos, true), "3.1.1")
+    expect(onPublish).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(ACKS)("is ignored at QoS %i on 5.0, which sends the reason code", async (qos, ack) => {
+    for (const mqtt311 of ["close", "ack", "withhold"] as const) {
+      const { wire, sent } = await refusing("5.0", mqtt311)
+      await receivePacket(wire, inbound(qos))
+      expect(sent()).toEqual([[ack[0], 0x03, 0x00, 0x01, 0x90]])
+      expect(wire.isConnected).toBe(true)
+    }
+  })
+})
+
+describe("MqttWire inbound topic aliases across a QoS 2 flow [§3.3.2.3.4]", () => {
+  function publishing(fields: Partial<PublishPacket>): PublishPacket {
+    return {
+      type: PacketType.PUBLISH,
+      topic: "",
+      qos: 2,
+      packetId: 1,
+      retain: false,
+      dup: false,
+      payload: new Uint8Array([1]),
+      ...fields
+    } as PublishPacket
+  }
+
+  it.each([false, true])(
+    "keeps an alias a QoS 2 publish set once PUBREL ends its flow (pubackAfterDelivery %s)",
+    async (pubackAfterDelivery) => {
+      const onPublish = vi.fn()
+      const { wire } = createWire({ onPublish }, { topicAliasMaximum: 2, pubackAfterDelivery })
+      await connectClient(wire)
+
+      await receivePacket(wire, publishing({ topic: "a/b", properties: { topicAlias: 1 } }))
+      await receivePacket(wire, { type: PacketType.PUBREL, packetId: 1 })
+      await receivePacket(wire, publishing({ packetId: 2, properties: { topicAlias: 1 } }))
+
+      expect(wire.isConnected).toBe(true)
+      expect(onPublish.mock.calls.map(([packet]) => (packet as PublishPacket).topic)).toEqual([
+        "a/b",
+        "a/b"
+      ])
+    }
+  )
+
+  it.each([
+    ["above topicAliasMaximum [MQTT-3.3.2-9]", { topic: "a/b", properties: { topicAlias: 3 } }],
+    ["no publish has set", { properties: { topicAlias: 2 } }]
+  ])("ends the session with 0x94 for an alias %s", async (_name, fields) => {
+    const onPublish = vi.fn()
+    const { wire, sentPackets } = createWire({ onPublish }, { topicAliasMaximum: 2 })
+    await connectClient(wire)
+    await receivePacket(wire, publishing(fields))
+
+    expect(onPublish).not.toHaveBeenCalled()
+    expect([...sentPackets[sentPackets.length - 1]]).toEqual([0xe0, 0x01, 0x94])
   })
 })
