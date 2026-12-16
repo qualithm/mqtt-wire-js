@@ -25,6 +25,9 @@
       "peerDependencies": {
         "fast-check": "^4.0.0",
       },
+      "optionalPeers": [
+        "fast-check",
+      ],
     },
   },
   "patchedDependencies": {

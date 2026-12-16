@@ -43,6 +43,13 @@
       "node": "./dist/testing/index.js",
       "import": "./dist/testing/index.js",
       "types": "./dist/testing/index.d.ts"
+    },
+    "./testing/generators": {
+      "bun": "./dist/testing/generators.js",
+      "deno": "./dist/testing/generators.js",
+      "node": "./dist/testing/generators.js",
+      "import": "./dist/testing/generators.js",
+      "types": "./dist/testing/generators.d.ts"
     }
   },
   "files": [
@@ -79,6 +86,11 @@
   "dependencies": {},
   "peerDependencies": {
     "fast-check": "^4.0.0"
+  },
+  "peerDependenciesMeta": {
+    "fast-check": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
