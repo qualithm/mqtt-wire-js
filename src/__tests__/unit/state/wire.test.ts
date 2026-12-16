@@ -5940,3 +5940,50 @@ describe("MqttWire PublishOutcome.mqtt311", () => {
     }
   })
 })
+
+describe("MqttWire inbound topic aliases across a QoS 2 flow [§3.3.2.3.4]", () => {
+  function publishing(fields: Partial<PublishPacket>): PublishPacket {
+    return {
+      type: PacketType.PUBLISH,
+      topic: "",
+      qos: 2,
+      packetId: 1,
+      retain: false,
+      dup: false,
+      payload: new Uint8Array([1]),
+      ...fields
+    } as PublishPacket
+  }
+
+  it.each([false, true])(
+    "keeps an alias a QoS 2 publish set once PUBREL ends its flow (pubackAfterDelivery %s)",
+    async (pubackAfterDelivery) => {
+      const onPublish = vi.fn()
+      const { wire } = createWire({ onPublish }, { topicAliasMaximum: 2, pubackAfterDelivery })
+      await connectClient(wire)
+
+      await receivePacket(wire, publishing({ topic: "a/b", properties: { topicAlias: 1 } }))
+      await receivePacket(wire, { type: PacketType.PUBREL, packetId: 1 })
+      await receivePacket(wire, publishing({ packetId: 2, properties: { topicAlias: 1 } }))
+
+      expect(wire.isConnected).toBe(true)
+      expect(onPublish.mock.calls.map(([packet]) => (packet as PublishPacket).topic)).toEqual([
+        "a/b",
+        "a/b"
+      ])
+    }
+  )
+
+  it.each([
+    ["above topicAliasMaximum [MQTT-3.3.2-9]", { topic: "a/b", properties: { topicAlias: 3 } }],
+    ["no publish has set", { properties: { topicAlias: 2 } }]
+  ])("ends the session with 0x94 for an alias %s", async (_name, fields) => {
+    const onPublish = vi.fn()
+    const { wire, sentPackets } = createWire({ onPublish }, { topicAliasMaximum: 2 })
+    await connectClient(wire)
+    await receivePacket(wire, publishing(fields))
+
+    expect(onPublish).not.toHaveBeenCalled()
+    expect([...sentPackets[sentPackets.length - 1]]).toEqual([0xe0, 0x01, 0x94])
+  })
+})
