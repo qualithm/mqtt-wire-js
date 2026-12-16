@@ -8,7 +8,16 @@
  */
 
 import type { PacketType } from "../constants.js"
-import type { ProtocolVersion, QoS, ReasonCode } from "../types.js"
+import type {
+  AuthReasonCode,
+  ConnackReasonCode,
+  DisconnectReasonCode,
+  PubackReasonCode,
+  PubrelReasonCode,
+  SubackReasonCode,
+  UnsubackReasonCode
+} from "../reason-codes.js"
+import type { ProtocolVersion, QoS } from "../types.js"
 
 // -----------------------------------------------------------------------------
 // Common Types
@@ -195,7 +204,7 @@ export type ConnackPacket = {
    * MQTT 5.0 reason code; 0x00 accepts and any other code refuses. Under 3.1.1 it is mapped
    * to and from the return code on the wire, never written as one.
    */
-  readonly reasonCode: ReasonCode
+  readonly reasonCode: ConnackReasonCode
   /** CONNACK properties (5.0) */
   readonly properties?: ConnackProperties
 }
@@ -289,7 +298,7 @@ export type PubackPacket = {
   /** Packet identifier */
   readonly packetId: number
   /** Reason code (5.0, defaults to 0x00) */
-  readonly reasonCode?: ReasonCode
+  readonly reasonCode?: PubackReasonCode
   /** PUBACK properties (5.0) */
   readonly properties?: PubAckProperties
 }
@@ -309,7 +318,7 @@ export type PubrecPacket = {
   /** Packet identifier */
   readonly packetId: number
   /** Reason code (5.0, defaults to 0x00) */
-  readonly reasonCode?: ReasonCode
+  readonly reasonCode?: PubackReasonCode
   /** PUBREC properties (5.0) */
   readonly properties?: PubAckProperties
 }
@@ -329,7 +338,7 @@ export type PubrelPacket = {
   /** Packet identifier */
   readonly packetId: number
   /** Reason code (5.0, defaults to 0x00) */
-  readonly reasonCode?: ReasonCode
+  readonly reasonCode?: PubrelReasonCode
   /** PUBREL properties (5.0) */
   readonly properties?: PubAckProperties
 }
@@ -349,7 +358,7 @@ export type PubcompPacket = {
   /** Packet identifier */
   readonly packetId: number
   /** Reason code (5.0, defaults to 0x00) */
-  readonly reasonCode?: ReasonCode
+  readonly reasonCode?: PubrelReasonCode
   /** PUBCOMP properties (5.0) */
   readonly properties?: PubAckProperties
 }
@@ -409,7 +418,7 @@ export type SubackPacket = {
   /** Packet identifier */
   readonly packetId: number
   /** Reason codes for each subscription */
-  readonly reasonCodes: readonly ReasonCode[]
+  readonly reasonCodes: readonly SubackReasonCode[]
   /** SUBACK properties (5.0) */
   readonly properties?: SubackProperties
 }
@@ -467,7 +476,7 @@ export type UnsubackPacket = {
   /** Packet identifier */
   readonly packetId: number
   /** Reason codes (5.0, one per topic filter) */
-  readonly reasonCodes?: readonly ReasonCode[]
+  readonly reasonCodes?: readonly UnsubackReasonCode[]
   /** UNSUBACK properties (5.0) */
   readonly properties?: UnsubackProperties
 }
@@ -527,7 +536,7 @@ export type DisconnectPacket = {
   /** Packet type discriminator. */
   readonly type: typeof PacketType.DISCONNECT
   /** Reason code (5.0, defaults to 0x00) */
-  readonly reasonCode?: ReasonCode
+  readonly reasonCode?: DisconnectReasonCode
   /** DISCONNECT properties (5.0) */
   readonly properties?: DisconnectProperties
 }
@@ -559,7 +568,7 @@ export type AuthPacket = {
   /** Packet type discriminator. */
   readonly type: typeof PacketType.AUTH
   /** Reason code (0x00=success, 0x18=continue, 0x19=re-auth) */
-  readonly reasonCode: ReasonCode
+  readonly reasonCode: AuthReasonCode
   /** AUTH properties */
   readonly properties?: AuthProperties
 }

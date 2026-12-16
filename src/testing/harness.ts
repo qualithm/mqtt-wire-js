@@ -44,8 +44,9 @@ import type {
   UnsubackPacket,
   UnsubscribePacket
 } from "../packets/types.js"
+import type { DisconnectReasonCode } from "../reason-codes.js"
 import type { LifecycleHooks, MqttWireOptions } from "../state/types.js"
-import type { ProtocolVersion, QoS, ReasonCode } from "../types.js"
+import type { ProtocolVersion, QoS } from "../types.js"
 import { MqttWire } from "../wire.js"
 
 // -----------------------------------------------------------------------------
@@ -370,7 +371,7 @@ export class TestHarness {
   /**
    * Simulate client sending DISCONNECT.
    */
-  async clientDisconnect(reasonCode: ReasonCode = 0x00): Promise<void> {
+  async clientDisconnect(reasonCode: DisconnectReasonCode = 0x00): Promise<void> {
     const disconnect: DisconnectPacket = {
       type: PacketType.DISCONNECT,
       reasonCode

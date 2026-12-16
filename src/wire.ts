@@ -29,6 +29,13 @@ import type {
   SubackPacket,
   UnsubackPacket
 } from "./packets/types.js"
+import {
+  CONNACK_REASON_CODES,
+  type ConnackReasonCode,
+  DISCONNECT_REASON_CODES,
+  type DisconnectReasonCode,
+  isReasonCodeIn
+} from "./reason-codes.js"
 import { PacketIdAllocator } from "./state/packet-id.js"
 import { QoSFlowTracker } from "./state/qos-flow.js"
 import { TopicAliasError, TopicAliasManager } from "./state/topic-alias.js"
@@ -97,6 +104,11 @@ const DECODE_REASON_CODES: Partial<Record<DecodeErrorCode, ReasonCode>> = {
  */
 function protocolErrorFromDecode(error: DecodeError): ProtocolError {
   return new ProtocolError(error.message, DECODE_REASON_CODES[error.code] ?? 0x81, error.code)
+}
+
+/** `code` if a CONNACK can carry it, otherwise 0x80 (Unspecified error). */
+function connackReasonCode(code: ReasonCode): ConnackReasonCode {
+  return isReasonCodeIn(CONNACK_REASON_CODES, code) ? code : 0x80
 }
 
 /** Throw a `RangeError` unless `value` is an integer of at least `min`, or `Infinity`. */
@@ -740,7 +752,7 @@ export class MqttWire {
    *   stays connected
    */
   async disconnect(
-    reasonCode: ReasonCode = 0x00,
+    reasonCode: DisconnectReasonCode = 0x00,
     properties?: DisconnectPacket["properties"]
   ): Promise<void> {
     if (this.closing) {
@@ -911,9 +923,11 @@ export class MqttWire {
     let connack: ConnackPacket
     try {
       connack = await this.hooks.onConnect(packet, { signal })
+      // A CONNACK that can't be encoded refuses the client like a throw does.
+      encodePacket(connack, this.protocolVersion, SENT_BY_SERVER)
     } catch (err) {
       // Hook rejected the connection
-      const reasonCode = err instanceof ProtocolError ? err.reasonCode : 0x80
+      const reasonCode = err instanceof ProtocolError ? connackReasonCode(err.reasonCode) : 0x80
       const errorConnack: ConnackPacket = {
         type: PacketType.CONNACK,
         sessionPresent: false,
@@ -1277,6 +1291,9 @@ export class MqttWire {
         packetId: packet.packetId
       }
       await this.sendPacket(pubrel)
+    } else if (result.flow) {
+      // A failure reason code ends the flow, so its packet ID is free again.
+      this.packetIds.release(packet.packetId)
     }
   }
 
@@ -1444,7 +1461,7 @@ export class MqttWire {
     await this.closeWithError(error, {
       type: PacketType.CONNACK,
       sessionPresent: false,
-      reasonCode: error.reasonCode
+      reasonCode: connackReasonCode(error.reasonCode)
     })
   }
 
@@ -1490,9 +1507,13 @@ export class MqttWire {
 
   /** The DISCONNECT that gives the client `reasonCode`, or undefined when it can't be told. */
   private disconnectFor(reasonCode: ReasonCode): DisconnectPacket | undefined {
-    return this.state === "connected" && this.protocolVersion === "5.0"
-      ? { type: PacketType.DISCONNECT, reasonCode }
-      : undefined
+    if (this.state !== "connected" || this.protocolVersion !== "5.0") {
+      return undefined
+    }
+    return {
+      type: PacketType.DISCONNECT,
+      reasonCode: isReasonCodeIn(DISCONNECT_REASON_CODES, reasonCode) ? reasonCode : 0x80
+    }
   }
 
   /** Send the session's last packet, giving up after `closeTimeoutMs`; errors are dropped. */
