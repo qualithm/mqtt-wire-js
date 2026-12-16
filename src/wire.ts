@@ -10,7 +10,12 @@
 
 import { StreamFramer } from "./codec/framing.js"
 import { PacketType } from "./constants.js"
-import { type DecodeLimits, decodePacket, encodePacket } from "./packets/index.js"
+import {
+  type DecodeLimits,
+  decodePacket,
+  type EncodeOptions,
+  encodePacket
+} from "./packets/index.js"
 import type {
   ConnackPacket,
   ConnectPacket,
@@ -164,6 +169,9 @@ export class StateError extends Error {
  * acknowledged): its signal never aborts, since the client won't send it again.
  */
 const DELIVERED: HookContext = { signal: new AbortController().signal }
+
+/** The wire is always the server, so its packets keep the server's rules. */
+const SENT_BY_SERVER: EncodeOptions = { sender: "server" }
 
 /** Options with their defaults applied; `serverKeepAlive` has none. */
 type ResolvedWireOptions = Required<Omit<MqttWireOptions, "serverKeepAlive">> &
@@ -619,6 +627,7 @@ export class MqttWire {
    *   Receive Maximum of unacknowledged messages is already reached
    * @throws {PacketTooLargeError} when the encoded PUBLISH exceeds the
    *   client's Maximum Packet Size
+   * @throws {EncodeError} when the message can't be encoded
    */
   async publish(
     topic: string,
@@ -657,12 +666,9 @@ export class MqttWire {
       }
     }
 
-    const packet: PublishPacket = {
+    const message = {
       type: PacketType.PUBLISH,
       topic: resolvedTopic,
-      // Any id encodes to the same two bytes, so the size check needs no real one.
-      packetId: qos > 0 ? 1 : undefined,
-      qos,
       retain: options.retain ?? false,
       dup: options.dup ?? false,
       payload,
@@ -670,13 +676,15 @@ export class MqttWire {
         topicAlias !== undefined ? { ...options.properties, topicAlias } : options.properties
     }
 
-    const size = encodePacket(packet, this.protocolVersion).length
+    // Any id encodes to the same two bytes, so the size check needs no real one.
+    const sized: PublishPacket = qos === 0 ? { ...message, qos } : { ...message, qos, packetId: 1 }
+    const size = encodePacket(sized, this.protocolVersion, SENT_BY_SERVER).length
     if (size > this.clientMaximumPacketSize) {
       throw new PacketTooLargeError(size, this.clientMaximumPacketSize)
     }
 
-    const packetId = qos > 0 ? this.packetIds.allocate() : undefined
-    const outbound: PublishPacket = { ...packet, packetId }
+    const outbound: PublishPacket =
+      qos === 0 ? sized : { ...message, qos, packetId: this.packetIds.allocate() }
     aliases?.getOrAssignOutbound(topic)
 
     // Track QoS flow before sending
@@ -688,7 +696,7 @@ export class MqttWire {
     }
 
     await this.sendPacket(outbound)
-    return packetId
+    return outbound.packetId
   }
 
   // ---------------------------------------------------------------------------
@@ -704,7 +712,10 @@ export class MqttWire {
    * finish, so `onDisconnect` may run after it resolves.
    *
    * @param reasonCode - Disconnect reason (default: 0x00 normal)
-   * @param properties - DISCONNECT properties
+   * @param properties - DISCONNECT properties. A server must not send a Session
+   *   Expiry Interval [MQTT-3.14.2-2]
+   * @throws {EncodeError} when the DISCONNECT can't be encoded; the session
+   *   stays connected
    */
   async disconnect(
     reasonCode: ReasonCode = 0x00,
@@ -718,6 +729,9 @@ export class MqttWire {
       await this.endSession()
       return
     }
+    const packet: DisconnectPacket = { type: PacketType.DISCONNECT, reasonCode, properties }
+    // Refuse a bad argument here, before the close starts: sendFinal drops errors.
+    encodePacket(packet, this.protocolVersion, SENT_BY_SERVER)
     this.closing = true
     this.hookAbort.abort()
     this.stopKeepalive()
@@ -726,12 +740,6 @@ export class MqttWire {
 
     // MQTT 5.0: Send DISCONNECT packet
     if (this.protocolVersion === "5.0") {
-      const packet: DisconnectPacket = {
-        type: PacketType.DISCONNECT,
-        reasonCode,
-        properties
-      }
-
       await this.sendFinal(packet)
     }
 
@@ -1047,7 +1055,7 @@ export class MqttWire {
     const resolvedPacket: PublishPacket =
       resolvedTopic !== packet.topic ? { ...packet, topic: resolvedTopic } : packet
 
-    if (packet.qos === 0 || packet.packetId === undefined) {
+    if (packet.qos === 0) {
       // QoS 0: Deliver immediately
       if (this.hooks.onPublish) {
         await this.hooks.onPublish(resolvedPacket, DELIVERED)
@@ -1620,13 +1628,13 @@ export class MqttWire {
    */
   private encodeWithinClientLimit(packet: MqttPacket): Uint8Array {
     const limit = this.clientMaximumPacketSize
-    const data = encodePacket(packet, this.protocolVersion)
+    const data = encodePacket(packet, this.protocolVersion, SENT_BY_SERVER)
     if (data.length <= limit) {
       return data
     }
     const trimmed = withoutDiagnostics(packet)
     if (trimmed !== undefined) {
-      const smaller = encodePacket(trimmed, this.protocolVersion)
+      const smaller = encodePacket(trimmed, this.protocolVersion, SENT_BY_SERVER)
       if (smaller.length <= limit) {
         return smaller
       }

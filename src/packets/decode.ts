@@ -42,6 +42,7 @@ import type {
   PingrespPacket,
   PubackPacket,
   PubcompPacket,
+  PublishDelivery,
   PublishPacket,
   PubrecPacket,
   PubrelPacket,
@@ -411,13 +412,13 @@ function decodePublish(
   }
 
   // Packet identifier (QoS > 0 only)
-  let packetId: number | undefined
-  if (qos > 0) {
+  let delivery: PublishDelivery = { qos: 0 }
+  if (qos !== 0) {
     const packetIdResult = reader.readUint16()
     if (!packetIdResult.ok) {
       return packetIdResult
     }
-    packetId = packetIdResult.value
+    delivery = { qos, packetId: packetIdResult.value }
   }
 
   // Properties (5.0 only)
@@ -449,8 +450,7 @@ function decodePublish(
   const packet: PublishPacket = {
     type: PacketType.PUBLISH,
     topic: topic.value,
-    packetId,
-    qos,
+    ...delivery,
     retain,
     dup,
     payload,

@@ -21,6 +21,7 @@ export type {
   PubackPacket,
   PubAckProperties,
   PubcompPacket,
+  PublishDelivery,
   PublishPacket,
   PublishProperties,
   PubrecPacket,
@@ -41,7 +42,7 @@ export type {
 } from "./types.js"
 
 // Encoding
-export { encodePacket } from "./encode.js"
+export { type EncodeOptions, encodePacket } from "./encode.js"
 
 // Decoding
 export { type DecodedPacket, decodePacket } from "./decode.js"

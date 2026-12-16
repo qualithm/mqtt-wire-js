@@ -149,8 +149,8 @@ export type ConnackProperties = {
   readonly sessionExpiryInterval?: number
   /** Receive maximum */
   readonly receiveMaximum?: number
-  /** Maximum QoS supported */
-  readonly maximumQoS?: QoS
+  /** Maximum QoS supported; omit it for QoS 2 (§3.2.2.3.4) */
+  readonly maximumQoS?: 0 | 1
   /** Retain available */
   readonly retainAvailable?: boolean
   /** Maximum packet size */
@@ -227,19 +227,33 @@ export type PublishProperties = {
 }
 
 /**
+ * The QoS of a PUBLISH and the packet identifier it requires: QoS 1 and 2
+ * always carry one from 1 to 65535, and QoS 0 never does [MQTT-2.2.1-2].
+ */
+export type PublishDelivery =
+  | {
+      /** QoS level */
+      readonly qos: 0
+      /** Never set at QoS 0 */
+      readonly packetId?: never
+    }
+  | {
+      /** QoS level */
+      readonly qos: 1 | 2
+      /** Packet identifier */
+      readonly packetId: number
+    }
+
+/**
  * PUBLISH packet - Publish message.
  *
  * @see MQTT 5.0 §3.3
  */
-export type PublishPacket = {
+export type PublishPacket = PublishDelivery & {
   /** Packet type discriminator. */
   readonly type: typeof PacketType.PUBLISH
   /** Topic name */
   readonly topic: string
-  /** Packet identifier (QoS > 0 only) */
-  readonly packetId?: number
-  /** QoS level */
-  readonly qos: QoS
   /** Retain flag */
   readonly retain: boolean
   /** Duplicate delivery flag */

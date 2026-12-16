@@ -13,8 +13,7 @@ import { QoSFlowTracker } from "../../../state/qos-flow.js"
 const makePublish = (packetId: number, qos: 0 | 1 | 2): PublishPacket => ({
   type: PacketType.PUBLISH,
   topic: "test/topic",
-  packetId,
-  qos,
+  ...(qos === 0 ? { qos } : { qos, packetId }),
   retain: false,
   dup: false,
   payload: new Uint8Array([1, 2, 3])
@@ -61,10 +60,7 @@ describe("QoSFlowTracker", () => {
 
     it("throws for QoS 1 packet without packetId", () => {
       const tracker = new QoSFlowTracker()
-      const packet: PublishPacket = {
-        ...makePublish(1, 1),
-        packetId: undefined
-      }
+      const packet = { ...makePublish(1, 1), packetId: undefined } as unknown as PublishPacket
       expect(() => {
         tracker.startQoS1Outbound(packet, Date.now())
       }).toThrow("packetId")
@@ -189,10 +185,7 @@ describe("QoSFlowTracker", () => {
 
     it("throws for QoS 2 packet without packetId", () => {
       const tracker = new QoSFlowTracker()
-      const packet: PublishPacket = {
-        ...makePublish(1, 2),
-        packetId: undefined
-      }
+      const packet = { ...makePublish(1, 2), packetId: undefined } as unknown as PublishPacket
       expect(() => {
         tracker.startQoS2Outbound(packet, Date.now())
       }).toThrow("packetId")
