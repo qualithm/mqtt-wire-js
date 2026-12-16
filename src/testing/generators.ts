@@ -4,13 +4,18 @@
  * @example
  * ```ts
  * import * as fc from "fast-check"
+ * import { decodePacket, encodePacket } from "@qualithm/mqtt-wire"
  * import { arbPublishPacket } from "@qualithm/mqtt-wire/testing"
+ * import { expect } from "vitest"
  *
  * fc.assert(
  *   fc.property(arbPublishPacket, (packet) => {
- *     const encoded = encodePacket(packet, "5.0")
- *     const decoded = decodePacket(encoded, "5.0")
- *     return decoded.ok && deepEqual(decoded.value.packet, packet)
+ *     const decoded = decodePacket(encodePacket(packet, "5.0"), "5.0")
+ *     expect(decoded.ok && decoded.value.packet).toMatchObject({
+ *       topic: packet.topic,
+ *       qos: packet.qos,
+ *       payload: packet.payload
+ *     })
  *   })
  * )
  * ```
@@ -54,7 +59,24 @@ import type {
   WillMessage,
   WillProperties
 } from "../packets/types.js"
-import type { ProtocolVersion, QoS, ReasonCode } from "../types.js"
+import {
+  AUTH_REASON_CODES,
+  type AuthReasonCode,
+  CONNACK_REASON_CODES,
+  type ConnackReasonCode,
+  DISCONNECT_REASON_CODES,
+  type DisconnectReasonCode,
+  PUBACK_REASON_CODES,
+  type PubackReasonCode,
+  PUBREL_REASON_CODES,
+  type PubrelReasonCode,
+  ReasonCode,
+  SUBACK_REASON_CODES,
+  type SubackReasonCode,
+  UNSUBACK_REASON_CODES,
+  type UnsubackReasonCode
+} from "../reason-codes.js"
+import type { ProtocolVersion, QoS } from "../types.js"
 
 // -----------------------------------------------------------------------------
 // Protocol Primitives
@@ -85,62 +107,101 @@ export const arbSuccessReasonCode: fc.Arbitrary<ReasonCode> = fc.constantFrom(
 )
 
 /**
- * Arbitrary for common reason codes.
+ * Arbitrary for any defined reason code. Each packet type can carry only some
+ * of them; use its own arbitrary for a valid packet.
  */
-export const arbReasonCode: fc.Arbitrary<ReasonCode> = fc.constantFrom(
-  0x00, // Success
-  0x04, // Disconnect with will
-  0x10, // No matching subscribers
-  0x11, // No subscription existed
-  0x80, // Unspecified error
-  0x81, // Malformed packet
-  0x82, // Protocol error
-  0x83, // Implementation specific error
-  0x87, // Not authorized
-  0x8a, // Topic name invalid
-  0x8b, // Packet identifier in use
-  0x90, // Topic filter invalid
-  0x91, // Topic alias invalid
-  0x97, // Quota exceeded
-  0x99, // Payload format invalid
-  0x9a, // Retain not supported
-  0x9b, // QoS not supported
-  0x9d, // Shared subscription not supported
-  0x9e // Subscription identifier not supported
+export const arbReasonCode: fc.Arbitrary<ReasonCode> = fc.constantFrom(...Object.values(ReasonCode))
+
+/**
+ * Arbitrary for the reason codes CONNACK can carry.
+ */
+export const arbConnackReasonCode: fc.Arbitrary<ConnackReasonCode> = fc.constantFrom(
+  ...CONNACK_REASON_CODES
 )
+
+/**
+ * Arbitrary for the reason codes PUBACK and PUBREC can carry.
+ */
+export const arbPubackReasonCode: fc.Arbitrary<PubackReasonCode> = fc.constantFrom(
+  ...PUBACK_REASON_CODES
+)
+
+/**
+ * Arbitrary for the reason codes PUBREL and PUBCOMP can carry.
+ */
+export const arbPubrelReasonCode: fc.Arbitrary<PubrelReasonCode> = fc.constantFrom(
+  ...PUBREL_REASON_CODES
+)
+
+/**
+ * Arbitrary for the reason codes SUBACK can carry.
+ */
+export const arbSubackReasonCode: fc.Arbitrary<SubackReasonCode> = fc.constantFrom(
+  ...SUBACK_REASON_CODES
+)
+
+/**
+ * Arbitrary for the reason codes UNSUBACK can carry.
+ */
+export const arbUnsubackReasonCode: fc.Arbitrary<UnsubackReasonCode> = fc.constantFrom(
+  ...UNSUBACK_REASON_CODES
+)
+
+/**
+ * Arbitrary for the reason codes DISCONNECT can carry.
+ */
+export const arbDisconnectReasonCode: fc.Arbitrary<DisconnectReasonCode> = fc.constantFrom(
+  ...DISCONNECT_REASON_CODES
+)
+
+/**
+ * Arbitrary for the reason codes AUTH can carry.
+ */
+export const arbAuthReasonCode: fc.Arbitrary<AuthReasonCode> = fc.constantFrom(...AUTH_REASON_CODES)
 
 // -----------------------------------------------------------------------------
 // MQTT Strings
 // -----------------------------------------------------------------------------
 
 /**
- * Arbitrary for valid MQTT UTF-8 strings (1-65535 bytes when encoded).
- *
- * Excludes null characters, isolated surrogates, and control characters
- * prohibited by the MQTT 5.0 spec (§1.5.4).
+ * Arbitrary for one character an MQTT string allows: any Unicode scalar value
+ * but U+0000 and the control characters, so no lone surrogate (§1.5.4). ASCII,
+ * 2-byte, 3-byte and 4-byte (surrogate pair) characters and U+FEFF each come up
+ * often.
  */
-export const arbMqttString: fc.Arbitrary<string> = fc
-  .string({
-    minLength: 0,
-    maxLength: 256, // Keep reasonable for tests
-    unit: fc.integer({ min: 0x20, max: 0x7e }).map(String.fromCharCode) // Printable ASCII
-  })
-  .filter((s) => s.length <= 65535)
+export const arbMqttCharacter: fc.Arbitrary<string> = fc
+  .oneof(
+    { weight: 4, arbitrary: fc.integer({ min: 0x20, max: 0x7e }) },
+    fc.integer({ min: 0xa0, max: 0x7ff }),
+    fc.integer({ min: 0x800, max: 0xd7ff }),
+    fc.integer({ min: 0xe000, max: 0xffff }),
+    fc.integer({ min: 0x10000, max: 0x10ffff }),
+    fc.constant(0xfeff)
+  )
+  .map((codePoint) => String.fromCodePoint(codePoint))
+
+/**
+ * Arbitrary for valid MQTT UTF-8 strings, of up to 256 characters.
+ */
+export const arbMqttString: fc.Arbitrary<string> = fc.string({
+  minLength: 0,
+  maxLength: 256, // Keep reasonable for tests
+  unit: arbMqttCharacter
+})
+
+/** A topic level with no separator, wildcard, or `$` (which can start a reserved prefix). */
+const arbTopicLevel: fc.Arbitrary<string> = fc.string({
+  unit: arbMqttCharacter.filter((character) => !"/+#$".includes(character)),
+  minLength: 1,
+  maxLength: 10
+})
 
 /**
  * Arbitrary for MQTT topic names (no wildcards).
  */
 export const arbTopicName: fc.Arbitrary<string> = fc
-  .array(
-    fc.string({
-      unit: fc.constantFrom(..."abcdefghijklmnopqrstuvwxyz0123456789".split("")),
-      minLength: 1,
-      maxLength: 10
-    }),
-    { minLength: 1, maxLength: 5 }
-  )
-  .map((parts) => parts.join("/"))
-  .filter((s) => s.length > 0 && s.length <= 65535)
+  .array(arbTopicLevel, { minLength: 1, maxLength: 5 })
+  .map((levels) => levels.join("/"))
 
 /**
  * Arbitrary for MQTT topic filters (may contain wildcards).
@@ -150,17 +211,7 @@ export const arbTopicFilter: fc.Arbitrary<string> = fc.oneof(
   fc.constant("#"),
   arbTopicName.map((t) => `${t}/#`),
   fc
-    .array(
-      fc.oneof(
-        fc.string({
-          unit: fc.constantFrom(..."abcdefghijklmnopqrstuvwxyz0123456789".split("")),
-          minLength: 1,
-          maxLength: 10
-        }),
-        fc.constant("+")
-      ),
-      { minLength: 1, maxLength: 5 }
-    )
+    .array(fc.oneof(arbTopicLevel, fc.constant("+")), { minLength: 1, maxLength: 5 })
     .map((parts) => parts.join("/"))
 )
 
@@ -200,11 +251,7 @@ export const arbSmallBinary: fc.Arbitrary<Uint8Array> = fc.uint8Array({
  * Arbitrary for user properties.
  */
 export const arbUserProperty: fc.Arbitrary<UserProperty> = fc.tuple(
-  fc.string({
-    unit: fc.constantFrom(..."abcdefghijklmnopqrstuvwxyz".split("")),
-    minLength: 1,
-    maxLength: 16
-  }),
+  fc.string({ unit: arbMqttCharacter, minLength: 1, maxLength: 16 }),
   arbMqttString
 )
 
@@ -494,7 +541,7 @@ export const arbConnackPacket: fc.Arbitrary<ConnackPacket> = fc
     {
       type: fc.constant(PacketType.CONNACK as typeof PacketType.CONNACK),
       sessionPresent: fc.boolean(),
-      reasonCode: arbReasonCode,
+      reasonCode: arbConnackReasonCode,
       properties: arbConnackProperties
     },
     { requiredKeys: ["type", "sessionPresent", "reasonCode"] }
@@ -550,7 +597,7 @@ export const arbPubackPacket: fc.Arbitrary<PubackPacket> = fc.record(
   {
     type: fc.constant(PacketType.PUBACK as typeof PacketType.PUBACK),
     packetId: arbPacketId,
-    reasonCode: fc.option(arbReasonCode, { nil: undefined }),
+    reasonCode: fc.option(arbPubackReasonCode, { nil: undefined }),
     properties: arbPubAckProperties
   },
   { requiredKeys: ["type", "packetId"] }
@@ -563,7 +610,7 @@ export const arbPubrecPacket: fc.Arbitrary<PubrecPacket> = fc.record(
   {
     type: fc.constant(PacketType.PUBREC as typeof PacketType.PUBREC),
     packetId: arbPacketId,
-    reasonCode: fc.option(arbReasonCode, { nil: undefined }),
+    reasonCode: fc.option(arbPubackReasonCode, { nil: undefined }),
     properties: arbPubAckProperties
   },
   { requiredKeys: ["type", "packetId"] }
@@ -576,7 +623,7 @@ export const arbPubrelPacket: fc.Arbitrary<PubrelPacket> = fc.record(
   {
     type: fc.constant(PacketType.PUBREL as typeof PacketType.PUBREL),
     packetId: arbPacketId,
-    reasonCode: fc.option(arbReasonCode, { nil: undefined }),
+    reasonCode: fc.option(arbPubrelReasonCode, { nil: undefined }),
     properties: arbPubAckProperties
   },
   { requiredKeys: ["type", "packetId"] }
@@ -589,7 +636,7 @@ export const arbPubcompPacket: fc.Arbitrary<PubcompPacket> = fc.record(
   {
     type: fc.constant(PacketType.PUBCOMP as typeof PacketType.PUBCOMP),
     packetId: arbPacketId,
-    reasonCode: fc.option(arbReasonCode, { nil: undefined }),
+    reasonCode: fc.option(arbPubrelReasonCode, { nil: undefined }),
     properties: arbPubAckProperties
   },
   { requiredKeys: ["type", "packetId"] }
@@ -615,7 +662,7 @@ export const arbSubackPacket: fc.Arbitrary<SubackPacket> = fc.record(
   {
     type: fc.constant(PacketType.SUBACK as typeof PacketType.SUBACK),
     packetId: arbPacketId,
-    reasonCodes: fc.array(arbReasonCode, { minLength: 1, maxLength: 5 }),
+    reasonCodes: fc.array(arbSubackReasonCode, { minLength: 1, maxLength: 5 }),
     properties: arbSubackProperties
   },
   { requiredKeys: ["type", "packetId", "reasonCodes"] }
@@ -641,7 +688,7 @@ export const arbUnsubackPacket: fc.Arbitrary<UnsubackPacket> = fc.record(
   {
     type: fc.constant(PacketType.UNSUBACK as typeof PacketType.UNSUBACK),
     packetId: arbPacketId,
-    reasonCodes: fc.array(arbReasonCode, { minLength: 1, maxLength: 5 }),
+    reasonCodes: fc.array(arbUnsubackReasonCode, { minLength: 1, maxLength: 5 }),
     properties: arbUnsubackProperties
   },
   { requiredKeys: ["type", "packetId", "reasonCodes"] }
@@ -667,7 +714,7 @@ export const arbPingrespPacket: fc.Arbitrary<PingrespPacket> = fc.constant({
 export const arbDisconnectPacket: fc.Arbitrary<DisconnectPacket> = fc.record(
   {
     type: fc.constant(PacketType.DISCONNECT as typeof PacketType.DISCONNECT),
-    reasonCode: fc.option(arbReasonCode, { nil: undefined }),
+    reasonCode: fc.option(arbDisconnectReasonCode, { nil: undefined }),
     properties: arbDisconnectProperties
   },
   { requiredKeys: ["type"] }
@@ -679,14 +726,15 @@ export const arbDisconnectPacket: fc.Arbitrary<DisconnectPacket> = fc.record(
 export const arbAuthPacket: fc.Arbitrary<AuthPacket> = fc.record(
   {
     type: fc.constant(PacketType.AUTH as typeof PacketType.AUTH),
-    reasonCode: fc.constantFrom(0x00, 0x18, 0x19),
+    reasonCode: arbAuthReasonCode,
     properties: arbAuthProperties
   },
   { requiredKeys: ["type", "reasonCode"] }
 )
 
 /**
- * Arbitrary for any MQTT packet.
+ * Arbitrary for any MQTT packet. A CONNECT is at either version and the rest are
+ * MQTT 5.0 packets; use `arbMqttPacketFor` for a session of one version.
  */
 export const arbMqttPacket: fc.Arbitrary<MqttPacket> = fc.oneof(
   arbConnectPacket,
@@ -705,6 +753,71 @@ export const arbMqttPacket: fc.Arbitrary<MqttPacket> = fc.oneof(
   arbDisconnectPacket,
   arbAuthPacket
 )
+
+/**
+ * `packet` with only what MQTT 3.1.1 carries: no properties, no reason code but
+ * in CONNACK and SUBACK, and those limited to the ones it can express.
+ */
+function asPacket311(packet: Exclude<MqttPacket, AuthPacket>): MqttPacket {
+  switch (packet.type) {
+    case PacketType.CONNECT:
+      return asConnect311({ ...packet, protocolVersion: "3.1.1" })
+    case PacketType.CONNACK: {
+      const { type, sessionPresent, reasonCode } = packet
+      // The codes with a 3.1.1 return code of their own (3.1.1 §3.2.2.3)
+      const expressible = [0x00, 0x84, 0x85, 0x86, 0x87, 0x88].includes(reasonCode)
+      return { type, sessionPresent, reasonCode: expressible ? reasonCode : 0x88 }
+    }
+    case PacketType.PUBLISH:
+      return { ...packet, properties: undefined }
+    case PacketType.PUBACK:
+    case PacketType.PUBREC:
+    case PacketType.PUBREL:
+    case PacketType.PUBCOMP:
+    case PacketType.UNSUBACK:
+      return { type: packet.type, packetId: packet.packetId }
+    case PacketType.SUBSCRIBE:
+      return {
+        ...packet,
+        subscriptions: packet.subscriptions.map(({ topicFilter, options }) => ({
+          topicFilter,
+          options: { qos: options.qos }
+        })),
+        properties: undefined
+      }
+    case PacketType.SUBACK:
+      return {
+        ...packet,
+        reasonCodes: packet.reasonCodes.map((code) => (code >= 0x80 ? 0x80 : code)),
+        properties: undefined
+      }
+    case PacketType.UNSUBSCRIBE:
+      return { ...packet, properties: undefined }
+    case PacketType.DISCONNECT:
+      return { type: packet.type }
+    case PacketType.PINGREQ:
+    case PacketType.PINGRESP:
+      return packet
+  }
+}
+
+/**
+ * Arbitrary for any packet `version` can carry, holding only what it carries
+ * there, so `decodePacket(encodePacket(packet, version), version)` gives the
+ * same packet back.
+ *
+ * @param version - The protocol version of the session
+ */
+export function arbMqttPacketFor(version: ProtocolVersion): fc.Arbitrary<MqttPacket> {
+  if (version === "3.1.1") {
+    return arbMqttPacket
+      .filter((packet) => packet.type !== PacketType.AUTH)
+      .map((packet) => asPacket311(packet))
+  }
+  return arbMqttPacket.map((packet) =>
+    packet.type === PacketType.CONNECT ? { ...packet, protocolVersion: "5.0" } : packet
+  )
+}
 
 // -----------------------------------------------------------------------------
 // Chunk Splitting (for stream framing tests)

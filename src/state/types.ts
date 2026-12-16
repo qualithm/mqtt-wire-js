@@ -14,6 +14,7 @@ import type {
   UnsubackPacket,
   UnsubscribePacket
 } from "../packets/types.js"
+import type { PubackReasonCode } from "../reason-codes.js"
 import type { QoS, ReasonCode } from "../types.js"
 
 // -----------------------------------------------------------------------------
@@ -177,8 +178,12 @@ export type HookContext = {
 /**
  * Hook called when client sends CONNECT.
  *
- * Validates the connection request and returns CONNACK.
- * Throw an error to reject the connection.
+ * Validates the connection request and returns CONNACK. If this client ID is
+ * already connected on another wire, call `takeover()` on that wire and await it
+ * first: the server must disconnect the existing client [MQTT-3.1.4-3], and a
+ * wire can't see any connection but its own.
+ * Throw an error to reject the connection. A CONNACK the specification forbids,
+ * such as one with a reason code CONNACK doesn't define, rejects it the same way.
  */
 export type OnConnectHook = (
   packet: ConnectPacket,
@@ -190,7 +195,7 @@ export type OnConnectHook = (
  */
 export type PublishOutcome = {
   /** PUBACK or PUBREC reason code; 0x80 or above tells the client the message was not accepted */
-  readonly reasonCode: ReasonCode
+  readonly reasonCode: PubackReasonCode
   /** Human-readable reason, sent as the PUBACK's or PUBREC's reason string (5.0) */
   readonly reasonString?: string
 }
@@ -216,7 +221,8 @@ export type PublishOutcome = {
  * `ProtocolError` carrying the outcome's reason code. Outside `pubackAfterDelivery` the
  * acknowledgement goes out first; outside `pubackAfterDelivery`, and for QoS
  * 0, a returned outcome is ignored.
- * The packet's topic is already resolved from topic alias if applicable.
+ * The packet's topic is already resolved from topic alias if applicable, and
+ * is a valid topic name: never empty, with no wildcard.
  */
 export type OnPublishHook = (
   packet: PublishPacket,
@@ -228,7 +234,10 @@ export type OnPublishHook = (
 /**
  * Hook called when client sends SUBSCRIBE.
  *
- * Returns SUBACK with granted QoS or failure codes.
+ * Returns SUBACK with granted QoS or failure codes, one per subscription in
+ * `packet`. The wire has already checked every topic filter: on MQTT 5.0 it
+ * leaves an invalid one out of `packet` and answers it with 0x8F itself, and on
+ * 3.1.1 it ends the session instead.
  */
 export type OnSubscribeHook = (
   packet: SubscribePacket,
@@ -238,7 +247,8 @@ export type OnSubscribeHook = (
 /**
  * Hook called when client sends UNSUBSCRIBE.
  *
- * Returns UNSUBACK with success/failure codes.
+ * Returns UNSUBACK with success/failure codes, one per topic filter in
+ * `packet`. Invalid filters are left out of it, as for `onSubscribe`.
  */
 export type OnUnsubscribeHook = (
   packet: UnsubscribePacket,
@@ -248,8 +258,8 @@ export type OnUnsubscribeHook = (
 /**
  * Hook called once when a session ends, however it ends: a client DISCONNECT
  * (`packet`), a refused CONNECT, a protocol error, a connect or keepalive
- * timeout, a hook that threw (`reason`), or a local `disconnect()` or
- * `reset()`. It runs after `onSend` has taken any DISCONNECT the server sends
+ * timeout, a hook that threw (`reason`), a `takeover()` (`reason` is a
+ * `SessionTakenOverError`), or a local `disconnect()` or `reset()`. It runs after `onSend` has taken any DISCONNECT the server sends
  * (after an error, after at most `closeTimeoutMs`), so it is the place to close
  * the transport. A session starts when `receive()` first gets bytes or the
  * connect timeout passes; `reset()` on a wire that has neither doesn't call it.
@@ -273,7 +283,9 @@ export type OnSendHook = (data: Uint8Array) => void | Promise<void>
 export type OnErrorHook = (error: Error) => void
 
 /**
- * All lifecycle hooks (server-side).
+ * All lifecycle hooks (server-side). Each wire sees one connection, so what
+ * spans connections is the server's: taking over an existing session with the
+ * same client ID (see `onConnect`), stored sessions, and publishing wills.
  */
 export type LifecycleHooks = {
   /** Called when client sends CONNECT; return CONNACK */
@@ -300,9 +312,23 @@ export type LifecycleHooks = {
  * Options for MqttWire (server-side).
  */
 export type MqttWireOptions = {
-  /** Maximum packet size to accept */
+  /**
+   * The largest packet, in bytes, the server accepts. A larger one ends the
+   * session with 0x95 (Packet too large). An accepting 5.0 CONNACK advertises
+   * it; `onConnect` may advertise a smaller Maximum Packet Size, which the wire
+   * sends but doesn't enforce. A positive integer or `Infinity`; the
+   * constructor throws a `RangeError` otherwise. Default: the protocol's limit.
+   */
   readonly maximumPacketSize?: number
-  /** Topic alias maximum (client → server) */
+  /**
+   * The highest topic alias the server accepts in a PUBLISH from the client;
+   * the client's own Topic Alias Maximum, from its CONNECT, governs the aliases
+   * the server sends. A PUBLISH above it ends the session with DISCONNECT 0x94
+   * (Topic Alias invalid). An accepting 5.0 CONNACK advertises it, and
+   * `onConnect` may advertise less. Left unset, a Topic Alias Maximum that
+   * `onConnect` advertises is enforced as it is, and aliases are off when it
+   * advertises none. A non-negative integer; 0 turns aliases off.
+   */
   readonly topicAliasMaximum?: number
   /** Keepalive timeout multiplier (default 1.5 per spec) */
   readonly keepAliveMultiplier?: number
@@ -326,17 +352,27 @@ export type MqttWireOptions = {
    * The most QoS 1 and QoS 2 publishes the client may have unacknowledged at
    * once: QoS 1 messages awaiting their PUBACK plus QoS 2 packet identifiers
    * awaiting PUBREL. A PUBLISH beyond it ends the session with DISCONNECT 0x93
-   * (Receive maximum exceeded). Advertise the same value as the CONNACK's
-   * `receiveMaximum` property so clients stay within it. 1 to 65535; default
-   * 65535.
+   * (Receive maximum exceeded). An accepting 5.0 CONNACK advertises it, and
+   * `onConnect` may advertise less, which the wire then enforces. 1 to 65535;
+   * default 65535.
    */
   readonly receiveMaximum?: number
   /**
    * The highest QoS the server accepts on an inbound PUBLISH. A PUBLISH above
-   * it ends the session with DISCONNECT 0x9B (QoS not supported). Advertise
-   * the same value as the CONNACK's `maximumQoS` property. Default 2.
+   * it ends the session with DISCONNECT 0x9B (QoS not supported), and a 5.0
+   * CONNECT whose will is above it is refused with the same code. An accepting
+   * 5.0 CONNACK advertises it, and `onConnect` may advertise less, which the
+   * wire then enforces. Default 2.
    */
   readonly maximumQoS?: QoS
+  /**
+   * Whether the server accepts retained messages. When false, a PUBLISH with
+   * the retain flag ends the session with DISCONNECT 0x9A (Retain not
+   * supported), and a 5.0 CONNECT with a retained will is refused with the same
+   * code. An accepting 5.0 CONNACK advertises it, and `onConnect` may advertise
+   * false where this is true, which the wire then enforces. Default true.
+   */
+  readonly retainAvailable?: boolean
   /**
    * How long, in milliseconds, a session that `disconnect()` or an error is
    * closing waits for `onSend` to take its final DISCONNECT before it ends
@@ -373,7 +409,8 @@ export type MqttWireOptions = {
    * and separately a CONNECT's will properties. Over it, the packet is refused
    * before the next pair is decoded, so it never reaches a hook: the session
    * ends with DISCONNECT 0x97 (Quota exceeded) on a connected MQTT 5.0
-   * session, and closes otherwise. A non-negative integer or `Infinity`; the
+   * session, or a CONNACK with that code for a 5.0 CONNECT, and closes
+   * otherwise. A non-negative integer or `Infinity`; the
    * constructor throws a `RangeError` otherwise. Default `Infinity`
    * (unbounded).
    */
@@ -382,7 +419,8 @@ export type MqttWireOptions = {
    * The longest property block, in bytes (its length prefix not counted).
    * Over it, the packet is refused before any property is decoded, so it never
    * reaches a hook: the session ends with DISCONNECT 0x95 (Packet too large) on
-   * a connected MQTT 5.0 session, and closes otherwise. A non-negative integer
+   * a connected MQTT 5.0 session, or a CONNACK with that code for a 5.0
+   * CONNECT, and closes otherwise. A non-negative integer
    * or `Infinity`; the constructor throws a `RangeError` otherwise. Default
    * `Infinity` (unbounded).
    */
@@ -430,17 +468,20 @@ export type MqttWireOptions = {
 export type PingLimitAction = "drop" | "disconnect"
 
 /**
- * Default options.
+ * Default options. `serverKeepAlive` and `topicAliasMaximum` have none: leaving
+ * one unset has a meaning of its own.
  */
-export const DEFAULT_WIRE_OPTIONS: Required<Omit<MqttWireOptions, "serverKeepAlive">> = {
+export const DEFAULT_WIRE_OPTIONS: Required<
+  Omit<MqttWireOptions, "serverKeepAlive" | "topicAliasMaximum">
+> = {
   maximumPacketSize: 268435455, // MAX_VARIABLE_BYTE_INTEGER
-  topicAliasMaximum: 0,
   keepAliveMultiplier: 1.5,
   retryInterval: 5000,
   maxRetries: 3,
   pubackAfterDelivery: false,
   receiveMaximum: 65535,
   maximumQoS: 2,
+  retainAvailable: true,
   closeTimeoutMs: 5000,
   connectTimeoutMs: 10_000,
   maximumUserProperties: Number.POSITIVE_INFINITY,

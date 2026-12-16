@@ -9,13 +9,14 @@
  */
 
 import { MAX_PACKET_ID, MIN_PACKET_ID } from "../constants.js"
+import { MqttWireError } from "../errors.js"
 
 /**
  * Error thrown when no packet IDs are available.
  */
-export class PacketIdExhaustedError extends Error {
+export class PacketIdExhaustedError extends MqttWireError {
   constructor() {
-    super("no packet IDs available")
+    super("PACKET_ID_EXHAUSTED", "no packet IDs available")
     this.name = "PacketIdExhaustedError"
   }
 }

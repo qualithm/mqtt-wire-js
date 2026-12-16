@@ -12,8 +12,7 @@ export type {
   DecodeResult,
   DecodeSuccess,
   ProtocolVersion,
-  QoS,
-  ReasonCode
+  QoS
 } from "./types.js"
 export {
   decodeError,
@@ -23,6 +22,30 @@ export {
   ok,
   PROTOCOL_LEVEL
 } from "./types.js"
+
+// Errors
+export { MqttWireError, type MqttWireErrorCode } from "./errors.js"
+
+// Reason codes
+export type {
+  AuthReasonCode,
+  ConnackReasonCode,
+  DisconnectReasonCode,
+  PubackReasonCode,
+  PubrelReasonCode,
+  SubackReasonCode,
+  UnsubackReasonCode
+} from "./reason-codes.js"
+export {
+  AUTH_REASON_CODES,
+  CONNACK_REASON_CODES,
+  DISCONNECT_REASON_CODES,
+  PUBACK_REASON_CODES,
+  PUBREL_REASON_CODES,
+  ReasonCode,
+  SUBACK_REASON_CODES,
+  UNSUBACK_REASON_CODES
+} from "./reason-codes.js"
 
 // Constants
 export {
@@ -177,5 +200,6 @@ export {
   PacketTooLargeError,
   ProtocolError,
   ReceiveMaximumExceededError,
+  SessionTakenOverError,
   StateError
 } from "./wire.js"

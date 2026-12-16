@@ -12,6 +12,7 @@
  */
 
 import { decodeError, type DecodeResult, err, ok } from "../types.js"
+import { EncodeError } from "./errors.js"
 
 // -----------------------------------------------------------------------------
 // Types
@@ -246,7 +247,7 @@ export function decodeMqttString(
  *
  * @param str - The string to encode
  * @returns The length-prefixed UTF-8 bytes
- * @throws RangeError if the encoded string exceeds 65,535 bytes
+ * @throws {EncodeError} `STRING_TOO_LONG` if the encoded string exceeds 65,535 bytes
  *
  * @see MQTT 5.0 §1.5.4
  */
@@ -254,7 +255,11 @@ export function encodeMqttString(str: string): Uint8Array {
   const encoded = encodeUtf8(str)
 
   if (encoded.length > 65_535) {
-    throw new RangeError(`mqtt string too long: ${String(encoded.length)} bytes (max 65535)`)
+    throw new EncodeError(
+      "STRING_TOO_LONG",
+      `mqtt string too long: ${String(encoded.length)} bytes (max 65535)`,
+      "§1.5.4"
+    )
   }
 
   const result = new Uint8Array(2 + encoded.length)
@@ -306,11 +311,15 @@ export function decodeMqttBinary(
  *
  * @param data - The binary data to encode
  * @returns The length-prefixed binary data
- * @throws RangeError if the data exceeds 65,535 bytes
+ * @throws {EncodeError} `BINARY_TOO_LONG` if the data exceeds 65,535 bytes
  */
 export function encodeMqttBinary(data: Uint8Array): Uint8Array {
   if (data.length > 65_535) {
-    throw new RangeError(`mqtt binary too long: ${String(data.length)} bytes (max 65535)`)
+    throw new EncodeError(
+      "BINARY_TOO_LONG",
+      `mqtt binary too long: ${String(data.length)} bytes (max 65535)`,
+      "§1.5.6"
+    )
   }
 
   const result = new Uint8Array(2 + data.length)

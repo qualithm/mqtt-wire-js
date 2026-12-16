@@ -33,7 +33,7 @@ export type ServerEvent =
   | { type: "publish"; clientId: string; packet: PublishPacket }
   | { type: "subscribe"; clientId: string; packet: SubscribePacket }
   | { type: "unsubscribe"; clientId: string; packet: UnsubscribePacket }
-  | { type: "disconnect"; clientId: string }
+  | { type: "disconnect"; clientId: string; reason?: Error }
   | { type: "error"; clientId: string; error: Error }
 
 /**
@@ -81,6 +81,8 @@ export class TestServer {
   private readonly options: Required<Pick<TestServerOptions, "port" | "host">> & TestServerOptions
   private server: net.Server | null = null
   private readonly connections = new Map<net.Socket, MqttWire>()
+  /** The wire that holds each client ID's session. */
+  private readonly sessions = new Map<string, MqttWire>()
   private readonly eventListeners = new Map<string, (() => void)[]>()
 
   /** All recorded events */
@@ -231,15 +233,11 @@ export class TestServer {
   }
 
   /**
-   * Get a connected MqttWire instance by client ID.
+   * Get the MqttWire that holds a client ID's session. A later CONNECT with
+   * the same client ID takes it over.
    */
   getWire(clientId: string): MqttWire | undefined {
-    for (const wire of this.connections.values()) {
-      if (wire.clientId === clientId) {
-        return wire
-      }
-    }
-    return undefined
+    return this.sessions.get(clientId)
   }
 
   /**
@@ -279,13 +277,16 @@ export class TestServer {
           socket.write(data)
         },
 
-        onConnect: (connect: ConnectPacket): ConnackPacket => {
+        onConnect: async (connect: ConnectPacket): Promise<ConnackPacket> => {
           clientId = connect.clientId || `auto-${String(Date.now())}`
           this.recordEvent({
             type: "connect",
             clientId,
             packet: connect
           })
+          const existing = this.sessions.get(clientId)
+          this.sessions.set(clientId, wire)
+          await existing?.takeover()
 
           return {
             type: PacketType.CONNACK,
@@ -339,11 +340,15 @@ export class TestServer {
           }
         },
 
-        onDisconnect: () => {
+        onDisconnect: (_packet, reason) => {
           this.recordEvent({
             type: "disconnect",
-            clientId
+            clientId,
+            reason
           })
+          if (this.sessions.get(clientId) === wire) {
+            this.sessions.delete(clientId)
+          }
           // The wire has ended the session; close the transport too.
           socket.end()
         },

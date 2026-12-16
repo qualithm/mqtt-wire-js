@@ -10,6 +10,7 @@
 
 import { MAX_VARIABLE_BYTE_INTEGER, MAX_VARIABLE_BYTE_INTEGER_LENGTH } from "../constants.js"
 import { decodeError, type DecodeResult, err, ok } from "../types.js"
+import { checkRange } from "./errors.js"
 
 // -----------------------------------------------------------------------------
 // Types
@@ -34,7 +35,7 @@ export type VarintDecodeValue = {
  *
  * @param value - The integer value to encode (0 to 268,435,455)
  * @returns Number of bytes needed (1-4)
- * @throws RangeError if value is out of range
+ * @throws {EncodeError} if value is not an integer in range
  *
  * @example
  * ```ts
@@ -46,11 +47,7 @@ export type VarintDecodeValue = {
  * ```
  */
 export function variableByteIntegerLength(value: number): number {
-  if (value < 0 || value > MAX_VARIABLE_BYTE_INTEGER) {
-    throw new RangeError(
-      `variable byte integer out of range: ${String(value)} (max ${String(MAX_VARIABLE_BYTE_INTEGER)})`
-    )
-  }
+  checkRange("variable byte integer", value, 0, MAX_VARIABLE_BYTE_INTEGER)
 
   if (value < 128) {
     return 1
@@ -74,7 +71,8 @@ export function variableByteIntegerLength(value: number): number {
  * @param buffer - The buffer to write to
  * @param offset - The offset in the buffer to start writing
  * @returns Number of bytes written (1-4)
- * @throws RangeError if value is out of range or buffer is too small
+ * @throws {EncodeError} if value is not an integer in range
+ * @throws {RangeError} if buffer is too small
  *
  * @see MQTT 5.0 §1.5.5
  *
@@ -90,11 +88,7 @@ export function encodeVariableByteInteger(
   buffer: Uint8Array,
   offset: number
 ): number {
-  if (value < 0 || value > MAX_VARIABLE_BYTE_INTEGER) {
-    throw new RangeError(
-      `variable byte integer out of range: ${String(value)} (max ${String(MAX_VARIABLE_BYTE_INTEGER)})`
-    )
-  }
+  checkRange("variable byte integer", value, 0, MAX_VARIABLE_BYTE_INTEGER)
 
   let x = value
   let bytesWritten = 0
@@ -123,7 +117,7 @@ export function encodeVariableByteInteger(
  *
  * @param value - The integer value to encode (0 to 268,435,455)
  * @returns A new Uint8Array containing the encoded bytes
- * @throws RangeError if value is out of range
+ * @throws {EncodeError} if value is not an integer in range
  *
  * @example
  * ```ts

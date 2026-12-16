@@ -8,8 +8,10 @@
  * @packageDocumentation
  */
 
+import { EncodeError } from "./codec/errors.js"
 import { PacketArrivals, StreamFramer } from "./codec/framing.js"
 import { PacketType } from "./constants.js"
+import { MqttWireError, type MqttWireErrorCode } from "./errors.js"
 import {
   type DecodeOptions,
   decodePacket,
@@ -18,6 +20,7 @@ import {
 } from "./packets/index.js"
 import type {
   ConnackPacket,
+  ConnackProperties,
   ConnectPacket,
   DisconnectPacket,
   MqttPacket,
@@ -27,10 +30,20 @@ import type {
   PubrecPacket,
   PubrelPacket,
   SubackPacket,
-  UnsubackPacket
+  SubscribePacket,
+  UnsubackPacket,
+  UnsubscribePacket
 } from "./packets/types.js"
+import {
+  CONNACK_REASON_CODES,
+  type ConnackReasonCode,
+  DISCONNECT_REASON_CODES,
+  type DisconnectReasonCode,
+  isReasonCodeIn
+} from "./reason-codes.js"
 import { PacketIdAllocator } from "./state/packet-id.js"
 import { QoSFlowTracker } from "./state/qos-flow.js"
+import { SubscriptionIdentifiers } from "./state/subscription-ids.js"
 import { TopicAliasError, TopicAliasManager } from "./state/topic-alias.js"
 import {
   type ConnectionState,
@@ -40,8 +53,20 @@ import {
   type MqttWireOptions,
   type PublishOutcome
 } from "./state/types.js"
-import { validateTopicName } from "./topic.js"
-import type { DecodeError, DecodeErrorCode, ProtocolVersion, QoS, ReasonCode } from "./types.js"
+import {
+  isSharedSubscription,
+  parseSharedSubscription,
+  validateTopicFilter,
+  validateTopicName
+} from "./topic.js"
+import {
+  type DecodeError,
+  type DecodeErrorCode,
+  PROTOCOL_LEVEL,
+  type ProtocolVersion,
+  type QoS,
+  type ReasonCode
+} from "./types.js"
 
 // -----------------------------------------------------------------------------
 // Errors
@@ -50,18 +75,24 @@ import type { DecodeError, DecodeErrorCode, ProtocolVersion, QoS, ReasonCode } f
 /**
  * Error thrown for protocol violations.
  */
-export class ProtocolError extends Error {
+export class ProtocolError extends MqttWireError {
   /** MQTT reason code associated with this error. */
   readonly reasonCode: ReasonCode
 
-  /** Stable decode error code when the error came from decoding inbound bytes. */
-  readonly code?: DecodeErrorCode
-
-  constructor(message: string, reasonCode: ReasonCode = 0x82, code?: DecodeErrorCode) {
-    super(message)
+  /**
+   * @param message - What happened, for a person
+   * @param reasonCode - MQTT reason code to tell the client
+   * @param code - Stable code to branch on; the decode error's own when the
+   *   client's bytes didn't decode
+   */
+  constructor(
+    message: string,
+    reasonCode: ReasonCode = 0x82,
+    code: MqttWireErrorCode = "PROTOCOL_ERROR"
+  ) {
+    super(code, message)
     this.name = "ProtocolError"
     this.reasonCode = reasonCode
-    this.code = code
   }
 }
 
@@ -69,20 +100,32 @@ export class ProtocolError extends Error {
 const DECODE_REASON_CODES: Partial<Record<DecodeErrorCode, ReasonCode>> = {
   PACKET_TOO_LARGE: 0x95,
   PROPERTIES_TOO_LARGE: 0x95,
-  QUOTA_EXCEEDED: 0x97
+  PROTOCOL_ERROR: 0x82,
+  QUOTA_EXCEEDED: 0x97,
+  UNSUPPORTED_PROTOCOL_VERSION: 0x84
 }
 
 /**
  * Build a ProtocolError from a decode error, keeping its code.
  *
- * A packet or property block over a byte limit maps to 0x95 (Packet too
- * large, §3.1.2.11.4 / §4.13); one over a count limit (user properties,
- * subscription entries) maps to 0x97 (Quota exceeded), since its size is
- * within bounds but it asks for more of a resource than the server grants.
- * Every other decode failure maps to 0x81 (Malformed packet).
+ * - `PACKET_TOO_LARGE` and `PROPERTIES_TOO_LARGE`, over a byte limit: 0x95
+ *   (Packet too large, §3.1.2.11.4 / §4.13)
+ * - `PROTOCOL_ERROR`, well-formed bytes the protocol doesn't allow there, such
+ *   as a repeated property: 0x82 (Protocol Error, §4.13)
+ * - `QUOTA_EXCEEDED`, over a count limit (user properties, subscription
+ *   entries): 0x97 (Quota exceeded), since its size is within bounds but it
+ *   asks for more of a resource than the server grants
+ * - `UNSUPPORTED_PROTOCOL_VERSION`, a CONNECT at a level other than 4 or 5:
+ *   0x84 (Unsupported Protocol Version, §3.1.2.2)
+ * - any other code: 0x81 (Malformed Packet)
  */
 function protocolErrorFromDecode(error: DecodeError): ProtocolError {
   return new ProtocolError(error.message, DECODE_REASON_CODES[error.code] ?? 0x81, error.code)
+}
+
+/** `code` if a CONNACK can carry it, otherwise 0x80 (Unspecified error). */
+function connackReasonCode(code: ReasonCode): ConnackReasonCode {
+  return isReasonCodeIn(CONNACK_REASON_CODES, code) ? code : 0x80
 }
 
 /** Throw a `RangeError` unless `value` is an integer of at least `min`, or `Infinity`. */
@@ -101,8 +144,19 @@ function checkLimit(name: string, value: number, min: number): void {
  */
 export class ConnectTimeoutError extends ProtocolError {
   constructor() {
-    super("connect timeout", 0x8d)
+    super("connect timeout", 0x8d, "CONNECT_TIMEOUT")
     this.name = "ConnectTimeoutError"
+  }
+}
+
+/**
+ * Why a session that `takeover()` ended is over: the same client ID connected
+ * again. `onDisconnect` gets it as its reason.
+ */
+export class SessionTakenOverError extends ProtocolError {
+  constructor() {
+    super("session taken over", 0x8e, "SESSION_TAKEN_OVER")
+    this.name = "SessionTakenOverError"
   }
 }
 
@@ -110,7 +164,7 @@ export class ConnectTimeoutError extends ProtocolError {
  * Error thrown when a packet for the client would exceed the Maximum Packet
  * Size it sent in CONNECT. Nothing is sent [MQTT-3.1.2-24].
  */
-export class PacketTooLargeError extends Error {
+export class PacketTooLargeError extends MqttWireError {
   /** The encoded size of the packet, in bytes. */
   readonly size: number
 
@@ -119,6 +173,7 @@ export class PacketTooLargeError extends Error {
 
   constructor(size: number, limit: number) {
     super(
+      "MAXIMUM_PACKET_SIZE_EXCEEDED",
       `packet of ${String(size)} bytes exceeds the client maximum packet size of ${String(limit)}`
     )
     this.name = "PacketTooLargeError"
@@ -133,12 +188,15 @@ export class PacketTooLargeError extends Error {
  * CONNECT [MQTT-3.3.4-9]. Nothing is sent; retry once an acknowledgement frees
  * a slot.
  */
-export class ReceiveMaximumExceededError extends Error {
+export class ReceiveMaximumExceededError extends MqttWireError {
   /** The client's Receive Maximum. */
   readonly limit: number
 
   constructor(limit: number) {
-    super(`client receive maximum of ${String(limit)} unacknowledged messages reached`)
+    super(
+      "RECEIVE_MAXIMUM_EXCEEDED",
+      `client receive maximum of ${String(limit)} unacknowledged messages reached`
+    )
     this.name = "ReceiveMaximumExceededError"
     this.limit = limit
   }
@@ -153,12 +211,12 @@ const DEFAULT_CLIENT_MAXIMUM_PACKET_SIZE = 268435455
 /**
  * Error thrown for invalid state transitions.
  */
-export class StateError extends Error {
+export class StateError extends MqttWireError {
   /** The connection state when the error occurred. */
   readonly state: ConnectionState
 
   constructor(message: string, state: ConnectionState) {
-    super(message)
+    super("NOT_CONNECTED", message)
     this.name = "StateError"
     this.state = state
   }
@@ -173,9 +231,40 @@ const DELIVERED: HookContext = { signal: new AbortController().signal }
 /** The wire is always the server, so its packets keep the server's rules. */
 const SENT_BY_SERVER: EncodeOptions = { sender: "server" }
 
-/** Options with their defaults applied; `serverKeepAlive` has none. */
-type ResolvedWireOptions = Required<Omit<MqttWireOptions, "serverKeepAlive">> &
-  Pick<MqttWireOptions, "serverKeepAlive">
+/** What the server accepts from the client, as its CONNACK says (§3.2.2.3). */
+type ServerCapabilities = {
+  readonly receiveMaximum: number
+  readonly maximumQoS: QoS
+  readonly retainAvailable: boolean
+  readonly topicAliasMaximum: number
+  readonly subscriptionIdentifiersAvailable: boolean
+}
+
+/** The CONNACK properties in `asked` with `capabilities` stated in them. */
+function advertise(asked: ConnackProperties, capabilities: ServerCapabilities): ConnackProperties {
+  const { receiveMaximum, maximumQoS, retainAvailable, topicAliasMaximum } = capabilities
+  // A value the protocol assumes anyway is sent only when the hook sent it.
+  return {
+    ...asked,
+    ...((receiveMaximum !== 65535 || asked.receiveMaximum !== undefined) && { receiveMaximum }),
+    ...(maximumQoS !== 2 && { maximumQoS }),
+    ...((!retainAvailable || asked.retainAvailable !== undefined) && { retainAvailable }),
+    ...((topicAliasMaximum !== 0 || asked.topicAliasMaximum !== undefined) && {
+      topicAliasMaximum
+    })
+  }
+}
+
+/** The lower of two QoS levels. */
+function lowerQoS(a: QoS, b: QoS): QoS {
+  return a < b ? a : b
+}
+
+type OptionWithoutDefault = "serverKeepAlive" | "topicAliasMaximum"
+
+/** Options with their defaults applied, but for the ones that have none. */
+type ResolvedWireOptions = Required<Omit<MqttWireOptions, OptionWithoutDefault>> &
+  Pick<MqttWireOptions, OptionWithoutDefault>
 
 /** Apply the defaults to `options`; an option set to undefined keeps its default. */
 function resolveOptions(options: MqttWireOptions): ResolvedWireOptions {
@@ -192,6 +281,8 @@ function resolveOptions(options: MqttWireOptions): ResolvedWireOptions {
       `serverKeepAlive must be an integer from 1 to 65535, got ${String(serverKeepAlive)}`
     )
   }
+  checkLimit("maximumPacketSize", resolved.maximumPacketSize, 1)
+  checkLimit("topicAliasMaximum", resolved.topicAliasMaximum ?? 0, 0)
   checkLimit("maximumUserProperties", resolved.maximumUserProperties, 0)
   checkLimit("maximumPropertyBytes", resolved.maximumPropertyBytes, 0)
   checkLimit("maximumSubscriptionsPerPacket", resolved.maximumSubscriptionsPerPacket, 1)
@@ -248,6 +339,37 @@ function withoutDiagnostics(packet: MqttPacket): MqttPacket | undefined {
     userProperties?: unknown
   }
   return { ...packet, properties: rest }
+}
+
+/**
+ * The reason codes for a whole SUBSCRIBE or UNSUBSCRIBE: 0x8F (Topic Filter
+ * invalid) where `allowed` is false, and `codes`, given for the allowed
+ * filters alone, in the other places.
+ */
+function withRefusedFilters<T extends ReasonCode>(
+  allowed: readonly boolean[],
+  codes: readonly T[]
+): (T | 0x8f)[] {
+  if (!allowed.includes(false)) {
+    return [...codes]
+  }
+  const remaining = codes[Symbol.iterator]()
+  const merged: (T | 0x8f)[] = []
+  for (const isAllowed of allowed) {
+    if (!isAllowed) {
+      merged.push(0x8f)
+      continue
+    }
+    const next = remaining.next()
+    if (next.done === true) {
+      throw new MqttWireError(
+        "INVALID_PACKET",
+        `hook answered with ${String(codes.length)} reason codes, too few`
+      )
+    }
+    merged.push(next.value)
+  }
+  return merged
 }
 
 /** Let a timer not keep the process alive, where the runtime supports it. */
@@ -329,6 +451,9 @@ export class MqttWire {
   // Topic alias management
   private topicAliases: TopicAliasManager | null = null
 
+  /** Identifiers of the subscriptions granted on this connection. */
+  private readonly subscriptionIds = new SubscriptionIdentifiers()
+
   // Keepalive timer
   private keepAliveTimer: ReturnType<typeof setTimeout> | null = null
   /** Ends a session whose CONNECT isn't accepted within `connectTimeoutMs`. */
@@ -382,6 +507,8 @@ export class MqttWire {
   private receivesInFlight = 0
   /** The server's Receive Maximum for inbound publishes. */
   private readonly serverReceiveMaximum: number
+  /** What the server told this session's client it accepts; enforced on its publishes. */
+  private capabilities: ServerCapabilities
   /** Per-packet decode bounds from the options; every inbound packet is the client's. */
   private readonly decodeOptions: DecodeOptions
 
@@ -399,7 +526,7 @@ export class MqttWire {
    * @param hooks - Lifecycle hooks (onSend and onConnect are required)
    * @param options - Configuration options; one set to undefined keeps its default
    * @throws {RangeError} when `serverKeepAlive` isn't an integer from 1 to 65535, or a
-   *   `maximumUserProperties`, `maximumPropertyBytes` or `maximumSubscriptionsPerPacket` is
+   *   `maximumPacketSize`, `topicAliasMaximum`, `maximumUserProperties`, `maximumPropertyBytes` or `maximumSubscriptionsPerPacket` is
    *   out of range
    */
   constructor(hooks: LifecycleHooks, options: MqttWireOptions = {}) {
@@ -407,6 +534,7 @@ export class MqttWire {
     this.options = resolveOptions(options)
     this.framer = new StreamFramer(this.options.maximumPacketSize)
     this.serverReceiveMaximum = Math.max(1, Math.min(65535, this.options.receiveMaximum))
+    this.capabilities = this.optionCapabilities()
     this.decodeOptions = {
       sender: "client",
       maximumUserProperties: this.options.maximumUserProperties,
@@ -593,7 +721,7 @@ export class MqttWire {
         this.decodeOptions
       )
       if (!decodeResult.ok) {
-        await this.handleProtocolError(protocolErrorFromDecode(decodeResult.error))
+        await this.handleDecodeError(decodeResult.error)
         break
       }
 
@@ -626,6 +754,11 @@ export class MqttWire {
    * Nothing is sent, and no packet ID or topic alias is used, when the
    * message breaks a limit the client set in CONNECT.
    *
+   * On MQTT 5.0 the PUBLISH carries the Subscription Identifier of every
+   * subscription granted on this connection that `topic` matches
+   * [MQTT-3.3.4-3], unless `options.properties.subscriptionIdentifiers` gives
+   * them.
+   *
    * @param topic - Topic name
    * @param payload - Message payload
    * @param options - Publish options
@@ -635,7 +768,8 @@ export class MqttWire {
    *   Receive Maximum of unacknowledged messages is already reached
    * @throws {PacketTooLargeError} when the encoded PUBLISH exceeds the
    *   client's Maximum Packet Size
-   * @throws {EncodeError} when the message can't be encoded
+   * @throws {MqttWireError} for any other reason, told apart by `code`:
+   *   `INVALID_TOPIC`, or an `EncodeErrorCode` when the message can't be encoded
    */
   async publish(
     topic: string,
@@ -654,7 +788,7 @@ export class MqttWire {
     // Validate topic
     const topicResult = validateTopicName(topic)
     if (!topicResult.ok) {
-      throw new Error(`invalid topic: ${topicResult.error.message}`)
+      throw new MqttWireError("INVALID_TOPIC", `invalid topic: ${topicResult.error.message}`)
     }
 
     const qos = options.qos ?? 0
@@ -680,13 +814,12 @@ export class MqttWire {
       retain: options.retain ?? false,
       dup: options.dup ?? false,
       payload,
-      properties:
-        topicAlias !== undefined ? { ...options.properties, topicAlias } : options.properties
+      properties: this.publishProperties(topic, topicAlias, options.properties)
     }
 
     // Any id encodes to the same two bytes, so the size check needs no real one.
     const sized: PublishPacket = qos === 0 ? { ...message, qos } : { ...message, qos, packetId: 1 }
-    const size = encodePacket(sized, this.protocolVersion, SENT_BY_SERVER).length
+    const size = this.encode(sized).length
     if (size > this.clientMaximumPacketSize) {
       throw new PacketTooLargeError(size, this.clientMaximumPacketSize)
     }
@@ -707,6 +840,26 @@ export class MqttWire {
     return outbound.packetId
   }
 
+  /** The caller's properties with the topic alias and Subscription Identifiers added. */
+  private publishProperties(
+    topic: string,
+    topicAlias: number | undefined,
+    given: PublishPacket["properties"]
+  ): PublishPacket["properties"] {
+    const subscriptionIdentifiers =
+      this.protocolVersion === "5.0" && given?.subscriptionIdentifiers === undefined
+        ? this.subscriptionIds.matching(topic)
+        : []
+    if (topicAlias === undefined && subscriptionIdentifiers.length === 0) {
+      return given
+    }
+    return {
+      ...given,
+      ...(topicAlias !== undefined && { topicAlias }),
+      ...(subscriptionIdentifiers.length > 0 && { subscriptionIdentifiers })
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Disconnect
   // ---------------------------------------------------------------------------
@@ -722,31 +875,55 @@ export class MqttWire {
    * @param reasonCode - Disconnect reason (default: 0x00 normal)
    * @param properties - DISCONNECT properties. A server must not send a Session
    *   Expiry Interval [MQTT-3.14.2-2]
-   * @throws {EncodeError} when the DISCONNECT can't be encoded; the session
+   * @throws {MqttWireError} when the DISCONNECT can't be encoded; the session
    *   stays connected
    */
   async disconnect(
-    reasonCode: ReasonCode = 0x00,
+    reasonCode: DisconnectReasonCode = 0x00,
     properties?: DisconnectPacket["properties"]
   ): Promise<void> {
+    const packet: DisconnectPacket = { type: PacketType.DISCONNECT, reasonCode, properties }
+    // Refuse a bad argument here, before the close starts: sendFinal drops errors.
+    this.encode(packet)
+    await this.closeLocally(packet)
+  }
+
+  /**
+   * End this session because its client ID has connected on another wire.
+   *
+   * A server must disconnect the existing client before it accepts the new one
+   * [MQTT-3.1.4-3], and only it sees both connections: call this on the older
+   * wire from the newer one's `onConnect`, and await it before you return the
+   * CONNACK. Sends DISCONNECT 0x8E (Session taken over) on MQTT 5.0 and nothing
+   * on 3.1.1, then runs `onDisconnect` with a `SessionTakenOverError`. The
+   * client didn't send DISCONNECT, so publish its will there as for any other
+   * lost connection. Waits at most `closeTimeoutMs` for `onSend`, so a
+   * half-open connection can't hold up the new one. Safe to call in any state;
+   * a session already ending is left to finish.
+   */
+  async takeover(): Promise<void> {
+    await this.closeLocally(
+      { type: PacketType.DISCONNECT, reasonCode: 0x8e },
+      new SessionTakenOverError()
+    )
+  }
+
+  /** End the session from this side, sending `packet` if it is connected on 5.0. */
+  private async closeLocally(packet: DisconnectPacket, reason?: Error): Promise<void> {
     if (this.closing) {
       // An error or an earlier disconnect() is already ending the session.
       return
     }
     if (this.state !== "connected") {
-      await this.endSession()
+      await this.endSession(undefined, reason)
       return
     }
-    const packet: DisconnectPacket = { type: PacketType.DISCONNECT, reasonCode, properties }
-    // Refuse a bad argument here, before the close starts: sendFinal drops errors.
-    encodePacket(packet, this.protocolVersion, SENT_BY_SERVER)
     this.closing = true
     this.hookAbort.abort()
     this.stopKeepalive()
     this.state = "disconnecting"
     const { generation } = this
 
-    // MQTT 5.0: Send DISCONNECT packet
     if (this.protocolVersion === "5.0") {
       await this.sendFinal(packet)
     }
@@ -755,7 +932,7 @@ export class MqttWire {
       // reset() ended this session while the DISCONNECT was in flight.
       return
     }
-    await this.endSession()
+    await this.endSession(undefined, reason)
   }
 
   // ---------------------------------------------------------------------------
@@ -897,9 +1074,11 @@ export class MqttWire {
     let connack: ConnackPacket
     try {
       connack = await this.hooks.onConnect(packet, { signal })
+      // A CONNACK that can't be encoded refuses the client like a throw does.
+      this.encode(connack)
     } catch (err) {
       // Hook rejected the connection
-      const reasonCode = err instanceof ProtocolError ? err.reasonCode : 0x80
+      const reasonCode = err instanceof ProtocolError ? connackReasonCode(err.reasonCode) : 0x80
       const errorConnack: ConnackPacket = {
         type: PacketType.CONNACK,
         sessionPresent: false,
@@ -920,6 +1099,10 @@ export class MqttWire {
     }
 
     connack = this.applyServerKeepAlive(connack, packet.keepAlive)
+    connack = this.applyCapabilities(connack)
+    if (connack.reasonCode === 0x00 && this.protocolVersion === "5.0") {
+      connack = this.refuseWill(packet) ?? connack
+    }
 
     // Send CONNACK
     await this.sendConnack(connack)
@@ -934,7 +1117,8 @@ export class MqttWire {
         undefined,
         new ProtocolError(
           `connection refused: 0x${connack.reasonCode.toString(16)}`,
-          connack.reasonCode
+          connack.reasonCode,
+          "CONNECTION_REFUSED"
         )
       )
       return
@@ -949,8 +1133,8 @@ export class MqttWire {
 
     // Initialize topic alias manager
     this.topicAliases = new TopicAliasManager(
-      this.clientTopicAliasMaximum, // client → server
-      this.options.topicAliasMaximum // server → client
+      this.clientTopicAliasMaximum, // server → client, as the client allows
+      this.capabilities.topicAliasMaximum // client → server, as the CONNACK allows
     )
 
     // Start keepalive timer
@@ -989,6 +1173,74 @@ export class MqttWire {
       return connack
     }
     return { ...connack, properties: { ...connack.properties, serverKeepAlive: ceiling } }
+  }
+
+  /** The capabilities the options alone give. */
+  private optionCapabilities(): ServerCapabilities {
+    return {
+      receiveMaximum: this.serverReceiveMaximum,
+      maximumQoS: this.options.maximumQoS,
+      retainAvailable: this.options.retainAvailable,
+      topicAliasMaximum: Math.min(65535, this.options.topicAliasMaximum ?? 0),
+      subscriptionIdentifiersAvailable: true
+    }
+  }
+
+  /**
+   * Settle what this session accepts and return the CONNACK that tells the
+   * client. An option is a ceiling: `onConnect` may advertise less, and a
+   * higher value is lowered to it. An unset `topicAliasMaximum` sets no
+   * ceiling, so the hook's value stands. A 3.1.1 CONNACK carries none of this,
+   * so there the options hold alone.
+   */
+  private applyCapabilities(connack: ConnackPacket): ConnackPacket {
+    const limits = this.optionCapabilities()
+    this.capabilities = limits
+    if (this.protocolVersion !== "5.0" || connack.reasonCode !== 0x00) {
+      return connack
+    }
+    const asked = connack.properties ?? {}
+    const aliasCeiling =
+      this.options.topicAliasMaximum === undefined ? 65535 : limits.topicAliasMaximum
+    const maximumPacketSize = Math.min(
+      asked.maximumPacketSize ?? Number.POSITIVE_INFINITY,
+      this.options.maximumPacketSize
+    )
+    this.capabilities = {
+      receiveMaximum: Math.min(asked.receiveMaximum ?? 65535, limits.receiveMaximum),
+      maximumQoS: lowerQoS(asked.maximumQoS ?? 2, limits.maximumQoS),
+      retainAvailable: (asked.retainAvailable ?? true) && limits.retainAvailable,
+      topicAliasMaximum: Math.min(
+        asked.topicAliasMaximum ?? limits.topicAliasMaximum,
+        aliasCeiling
+      ),
+      subscriptionIdentifiersAvailable: asked.subscriptionIdentifiersAvailable ?? true
+    }
+    const properties = {
+      ...advertise(asked, this.capabilities),
+      ...(maximumPacketSize < DEFAULT_WIRE_OPTIONS.maximumPacketSize && { maximumPacketSize })
+    }
+    return Object.keys(properties).length === 0 ? connack : { ...connack, properties }
+  }
+
+  /**
+   * The CONNACK refusing a will the server said it can't accept: one above its
+   * Maximum QoS [MQTT-3.2.2-12] or a retained one with Retain Available false
+   * [MQTT-3.2.2-13].
+   */
+  private refuseWill({ will }: ConnectPacket): ConnackPacket | undefined {
+    if (will === undefined) {
+      return undefined
+    }
+    const { maximumQoS, retainAvailable } = this.capabilities
+    const refused = { type: PacketType.CONNACK, sessionPresent: false } as const
+    if (will.qos > maximumQoS) {
+      return { ...refused, reasonCode: 0x9b }
+    }
+    if (will.retain && !retainAvailable) {
+      return { ...refused, reasonCode: 0x9a }
+    }
+    return undefined
   }
 
   /**
@@ -1034,13 +1286,28 @@ export class MqttWire {
       return // Ignore if not connected
     }
 
-    if (packet.qos > this.options.maximumQoS) {
+    const { maximumQoS, retainAvailable, receiveMaximum } = this.capabilities
+    // [MQTT-3.2.2-11]
+    if (packet.qos > maximumQoS) {
       await this.handleProtocolError(
         new ProtocolError(
-          `publish qos ${String(packet.qos)} exceeds maximum qos ${String(this.options.maximumQoS)}`,
+          `publish qos ${String(packet.qos)} exceeds maximum qos ${String(maximumQoS)}`,
           0x9b
         )
       )
+      return
+    }
+    // [MQTT-3.2.2-14]
+    if (packet.retain && !retainAvailable) {
+      await this.handleProtocolError(
+        new ProtocolError("retained publish with retain not available", 0x9a)
+      )
+      return
+    }
+
+    const badTopic = this.checkTopicName(packet)
+    if (badTopic !== undefined) {
+      await this.handleProtocolError(badTopic)
       return
     }
 
@@ -1052,7 +1319,7 @@ export class MqttWire {
         resolvedTopic = this.topicAliases.resolveInbound(packet.topic, alias)
       } catch (e) {
         if (e instanceof TopicAliasError) {
-          await this.handleProtocolError(new ProtocolError(e.message, 0x94))
+          await this.handleProtocolError(new ProtocolError(e.message, 0x94, e.code))
           return
         }
         throw e
@@ -1076,9 +1343,9 @@ export class MqttWire {
       return
     }
 
-    if (this.inboundUnacknowledged + this.qosFlows.inboundCount >= this.serverReceiveMaximum) {
+    if (this.inboundUnacknowledged + this.qosFlows.inboundCount >= receiveMaximum) {
       await this.handleProtocolError(
-        new ProtocolError(`receive maximum ${String(this.serverReceiveMaximum)} exceeded`, 0x93)
+        new ProtocolError(`receive maximum ${String(receiveMaximum)} exceeded`, 0x93)
       )
       return
     }
@@ -1088,6 +1355,46 @@ export class MqttWire {
     } else {
       await this.handleQoS2Publish(resolvedPacket, packetId)
     }
+  }
+
+  /**
+   * The error for a PUBLISH topic a client must not send. It is checked before
+   * an alias is set, so an alias never stands for a bad topic.
+   */
+  private checkTopicName(packet: PublishPacket): ProtocolError | undefined {
+    if (packet.topic === "" && this.protocolVersion === "5.0") {
+      // Empty means "use the alias"; with none it is a Protocol Error (§3.3.2.1).
+      return packet.properties?.topicAlias === undefined
+        ? new ProtocolError("publish has neither a topic name nor a topic alias", 0x82)
+        : undefined
+    }
+    // Wildcards [MQTT-3.3.2-2] and, on 3.1.1, an empty topic [MQTT-4.7.3-1]
+    const result = validateTopicName(packet.topic)
+    return result.ok ? undefined : new ProtocolError(result.error.message, 0x90, "INVALID_TOPIC")
+  }
+
+  /** Whether a client may subscribe to `filter` in this session's version. */
+  private isFilterAllowed(filter: string): boolean {
+    // Shared subscriptions exist only in 5.0; 3.1.1 reads "$share" as a plain level.
+    return this.protocolVersion === "5.0" && isSharedSubscription(filter)
+      ? parseSharedSubscription(filter).ok
+      : validateTopicFilter(filter).ok
+  }
+
+  /**
+   * Check the topic filters of a SUBSCRIBE or UNSUBSCRIBE before its hook runs.
+   * Resolves to whether each is allowed, or to undefined once a bad one has
+   * ended an MQTT 3.1.1 session, whose acknowledgements can't name it.
+   */
+  private async checkFilters(filters: readonly string[]): Promise<boolean[] | undefined> {
+    const allowed = filters.map((filter) => this.isFilterAllowed(filter))
+    if (this.protocolVersion !== "5.0" && allowed.includes(false)) {
+      await this.handleProtocolError(
+        new ProtocolError("invalid topic filter", 0x8f, "INVALID_TOPIC")
+      )
+      return undefined
+    }
+    return allowed
   }
 
   /**
@@ -1239,7 +1546,8 @@ export class MqttWire {
     await this.handleProtocolError(
       new ProtocolError(
         `publish ${String(packetId)} refused with 0x${reasonCode.toString(16)}`,
-        reasonCode
+        reasonCode,
+        "PUBLISH_REFUSED"
       )
     )
   }
@@ -1263,6 +1571,9 @@ export class MqttWire {
         packetId: packet.packetId
       }
       await this.sendPacket(pubrel)
+    } else if (result.flow) {
+      // A failure reason code ends the flow, so its packet ID is free again.
+      this.packetIds.release(packet.packetId)
     }
   }
 
@@ -1295,58 +1606,78 @@ export class MqttWire {
     }
   }
 
-  private async handleSubscribe(
-    packet: Parameters<typeof encodePacket>[0] & { type: 8 }
-  ): Promise<void> {
+  private async handleSubscribe(packet: SubscribePacket): Promise<void> {
     if (this.state !== "connected") {
       return
     }
+    const identifier = packet.properties?.subscriptionIdentifier
+    if (identifier !== undefined && !this.capabilities.subscriptionIdentifiersAvailable) {
+      // §3.2.2.3.12
+      await this.handleProtocolError(
+        new ProtocolError("subscription identifier sent with none available", 0xa1)
+      )
+      return
+    }
+    const allowed = await this.checkFilters(packet.subscriptions.map((s) => s.topicFilter))
+    if (allowed === undefined) {
+      return
+    }
 
-    if (!this.hooks.onSubscribe) {
-      // No handler - grant all at requested QoS
-      const suback: SubackPacket = {
-        type: PacketType.SUBACK,
-        packetId: packet.packetId,
-        reasonCodes: packet.subscriptions.map((s) => s.options.qos)
+    const subscriptions = packet.subscriptions.filter((_, index) => allowed[index])
+    let suback: SubackPacket = {
+      type: PacketType.SUBACK,
+      packetId: packet.packetId,
+      // With no hook, grant each at its requested QoS
+      reasonCodes: subscriptions.map((s) => s.options.qos)
+    }
+    if (this.hooks.onSubscribe && subscriptions.length > 0) {
+      const { signal } = this.hookAbort
+      suback = await this.hooks.onSubscribe({ ...packet, subscriptions }, { signal })
+      if (signal.aborted || !this.isConnected) {
+        return
       }
-      await this.sendPacket(suback)
-      return
     }
-
-    // Call hook to get SUBACK
-    const { signal } = this.hookAbort
-    const suback = await this.hooks.onSubscribe(packet, { signal })
-    if (signal.aborted || !this.isConnected) {
-      return
+    const reasonCodes = withRefusedFilters(allowed, suback.reasonCodes)
+    // Recorded first: a publish may go out while the SUBACK is being sent.
+    for (const [index, { topicFilter }] of packet.subscriptions.entries()) {
+      if (reasonCodes[index] < 0x80) {
+        this.subscriptionIds.granted(topicFilter, identifier)
+      }
     }
-    await this.sendPacket(suback)
+    await this.sendPacket({ ...suback, reasonCodes })
   }
 
-  private async handleUnsubscribe(
-    packet: Parameters<typeof encodePacket>[0] & { type: 10 }
-  ): Promise<void> {
+  private async handleUnsubscribe(packet: UnsubscribePacket): Promise<void> {
     if (this.state !== "connected") {
       return
     }
+    const allowed = await this.checkFilters(packet.topicFilters)
+    if (allowed === undefined) {
+      return
+    }
 
-    if (!this.hooks.onUnsubscribe) {
-      // No handler - success for all
-      const unsuback: UnsubackPacket = {
-        type: PacketType.UNSUBACK,
-        packetId: packet.packetId,
-        reasonCodes: packet.topicFilters.map(() => 0x00)
+    const topicFilters = packet.topicFilters.filter((_, index) => allowed[index])
+    let unsuback: UnsubackPacket = {
+      type: PacketType.UNSUBACK,
+      packetId: packet.packetId,
+      // With no hook, succeed for each
+      reasonCodes: topicFilters.map(() => 0x00 as const)
+    }
+    if (this.hooks.onUnsubscribe && topicFilters.length > 0) {
+      const { signal } = this.hookAbort
+      unsuback = await this.hooks.onUnsubscribe({ ...packet, topicFilters }, { signal })
+      if (signal.aborted || !this.isConnected) {
+        return
       }
-      await this.sendPacket(unsuback)
-      return
     }
-
-    // Call hook to get UNSUBACK
-    const { signal } = this.hookAbort
-    const unsuback = await this.hooks.onUnsubscribe(packet, { signal })
-    if (signal.aborted || !this.isConnected) {
-      return
+    const reasonCodes = withRefusedFilters(allowed, unsuback.reasonCodes ?? [])
+    for (const [index, topicFilter] of packet.topicFilters.entries()) {
+      // A 3.1.1 hook may leave the codes out, since its UNSUBACK has none.
+      if ((reasonCodes[index] ?? 0x00) < 0x80) {
+        this.subscriptionIds.removed(topicFilter)
+      }
     }
-    await this.sendPacket(unsuback)
+    await this.sendPacket({ ...unsuback, reasonCodes })
   }
 
   private async handlePingreq(): Promise<void> {
@@ -1403,29 +1734,64 @@ export class MqttWire {
   }
 
   /**
+   * End the session for a packet that didn't decode. The connection's first
+   * CONNECT is answered with a CONNACK where its version provides one: return
+   * code 0x01 for a level the server doesn't support (3.1.1 [MQTT-3.1.2-2]),
+   * or the reason code for a 5.0 CONNECT. A 3.1.1 CONNECT that doesn't conform
+   * gets none (3.1.1 [MQTT-3.1.4-1]).
+   */
+  private async handleDecodeError(decoding: DecodeError): Promise<void> {
+    const error = protocolErrorFromDecode(decoding)
+    const { code, protocolLevel } = decoding
+    const unsupported = code === "UNSUPPORTED_PROTOCOL_VERSION"
+    if (
+      this.state !== "awaiting-connect" ||
+      this.connectReceived ||
+      !(unsupported || protocolLevel === PROTOCOL_LEVEL["5.0"])
+    ) {
+      // Past the first CONNECT, another is a Protocol Error whatever its level
+      // [MQTT-3.1.0-2], and DISCONNECT has no 0x84.
+      await this.handleProtocolError(
+        unsupported ? new ProtocolError(error.message, 0x82, code) : error
+      )
+      return
+    }
+    // A client of an unknown version reads the CONNACK in its oldest form.
+    this.protocolVersion = unsupported ? "3.1.1" : "5.0"
+    await this.closeWithError(error, {
+      type: PacketType.CONNACK,
+      sessionPresent: false,
+      reasonCode: connackReasonCode(error.reasonCode)
+    })
+  }
+
+  /**
    * End the session for `error`, once. The wire stops the keepalive and stops
    * reading before its first await, so a timer tick or a late chunk can't start
-   * a second close. On a connected 5.0 session it sends DISCONNECT with
-   * `reasonCode`, waiting at most `closeTimeoutMs` for `onSend`. Only then does
+   * a second close. On a connected 5.0 session it sends DISCONNECT with the
+   * reason code in `answer`; an `answer` that is a CONNACK goes out as it is.
+   * Either waits at most `closeTimeoutMs` for `onSend`. Only then does
    * `onError` run, so the hook may close the transport, and `onDisconnect`
    * runs last. Neither hook's throw escapes.
    */
-  private async closeWithError(error: Error, reasonCode: ReasonCode | undefined): Promise<void> {
+  private async closeWithError(
+    error: Error,
+    answer: ReasonCode | ConnackPacket | undefined
+  ): Promise<void> {
     if (this.closing || this.sessionEnded) {
       return
     }
     this.closing = true
     this.hookAbort.abort()
     const { generation } = this
-    const sendDisconnect =
-      reasonCode !== undefined && this.state === "connected" && this.protocolVersion === "5.0"
+    const final = typeof answer === "number" ? this.disconnectFor(answer) : answer
     this.stopKeepalive()
     this.state = "disconnecting"
 
-    if (sendDisconnect) {
-      await this.sendFinal({ type: PacketType.DISCONNECT, reasonCode })
+    if (final !== undefined) {
+      await this.sendFinal(final)
       if (generation !== this.generation) {
-        // reset() ended this session while the DISCONNECT was in flight.
+        // reset() ended this session while its last packet was in flight.
         return
       }
     }
@@ -1439,10 +1805,26 @@ export class MqttWire {
     }
   }
 
+  /** The DISCONNECT that gives the client `reasonCode`, or undefined when it can't be told. */
+  private disconnectFor(reasonCode: ReasonCode): DisconnectPacket | undefined {
+    if (this.state !== "connected" || this.protocolVersion !== "5.0") {
+      return undefined
+    }
+    return {
+      type: PacketType.DISCONNECT,
+      reasonCode: isReasonCodeIn(DISCONNECT_REASON_CODES, reasonCode) ? reasonCode : 0x80
+    }
+  }
+
   /** Send the session's last packet, giving up after `closeTimeoutMs`; errors are dropped. */
-  private async sendFinal(packet: DisconnectPacket): Promise<void> {
+  private async sendFinal(packet: DisconnectPacket | ConnackPacket): Promise<void> {
     try {
-      await this.withinCloseTimeout(this.sendPacket(packet))
+      // A refusing CONNACK is the only packet of its session, so no batch holds any before it.
+      const sending =
+        packet.type === PacketType.CONNACK
+          ? this.transmit([this.encodeWithinClientLimit(packet)])
+          : this.sendPacket(packet)
+      await this.withinCloseTimeout(sending)
     } catch {
       // The transport is going away; the close still happens.
     }
@@ -1530,11 +1912,11 @@ export class MqttWire {
 
         // If no packet for 1.5x keepalive, consider connection dead
         if (elapsed >= timeout) {
-          this.handleProtocolError(new ProtocolError("keepalive timeout", 0x8d)).catch(
-            (error: unknown) => {
-              this.reportHookError(error)
-            }
-          )
+          this.handleProtocolError(
+            new ProtocolError("keepalive timeout", 0x8d, "KEEP_ALIVE_TIMEOUT")
+          ).catch((error: unknown) => {
+            this.reportHookError(error)
+          })
         }
       },
       Math.floor(intervalMs / 2)
@@ -1627,6 +2009,21 @@ export class MqttWire {
   }
 
   /**
+   * Encode `packet` in this session's version, as the server.
+   *
+   * @throws {MqttWireError} with an `EncodeErrorCode` when it can't be encoded
+   */
+  private encode(packet: MqttPacket): Uint8Array {
+    try {
+      return encodePacket(packet, this.protocolVersion, SENT_BY_SERVER)
+    } catch (error) {
+      throw error instanceof EncodeError
+        ? new MqttWireError(error.code, error.message, { cause: error })
+        : error
+    }
+  }
+
+  /**
    * Encode `packet` for the client. One over the client's Maximum Packet Size
    * loses its Reason String and User Properties first, as each packet's
    * property rules allow (MQTT-3.4.2-2 and its siblings); a PUBLISH keeps
@@ -1637,13 +2034,13 @@ export class MqttWire {
    */
   private encodeWithinClientLimit(packet: MqttPacket): Uint8Array {
     const limit = this.clientMaximumPacketSize
-    const data = encodePacket(packet, this.protocolVersion, SENT_BY_SERVER)
+    const data = this.encode(packet)
     if (data.length <= limit) {
       return data
     }
     const trimmed = withoutDiagnostics(packet)
     if (trimmed !== undefined) {
-      const smaller = encodePacket(trimmed, this.protocolVersion, SENT_BY_SERVER)
+      const smaller = this.encode(trimmed)
       if (smaller.length <= limit) {
         return smaller
       }
@@ -1688,6 +2085,7 @@ export class MqttWire {
     this.framer.clear()
     this.arrivals.clear()
     this.topicAliases?.clear()
+    this.subscriptionIds.clear()
   }
 
   /**
@@ -1718,6 +2116,7 @@ export class MqttWire {
     this.qosFlows.setReceiveMaximum(DEFAULT_CLIENT_RECEIVE_MAXIMUM)
     this.clientTopicAliasMaximum = 0
     this.clientKeepAlive = 0
+    this.capabilities = this.optionCapabilities()
     this.pingWindowStart = 0
     this.pingsInWindow = 0
     this.connectReceived = false

@@ -14,7 +14,8 @@ and manages per-connection protocol state.
 - **Protocol Support** — MQTT 3.1.1 and 5.0 with full packet type coverage
 - **Codec Utilities** — BinaryReader, BinaryWriter, StreamFramer for low-level protocol handling
 - **QoS Tracking** — QoSFlowTracker and PacketIdAllocator for reliable message delivery
-- **Topic Aliases** — TopicAliasManager for MQTT 5.0 topic alias negotiation
+- **Topic Aliases** — MQTT 5.0 topic aliases in both directions, within the limits each side
+  advertises
 - **Multi-runtime** — Works with Bun, Node.js 20+, and Deno
 
 ## Installation
@@ -131,6 +132,11 @@ and the field's name, instead of wrapping to another value. Pass `{ sender: "ser
 argument to check the rules that bind only a server too: no Session Expiry Interval in DISCONNECT.
 `MqttWire` always does.
 
+Each packet type carries only the reason codes its table in the specification lists. The packet
+types name them (`PubackReasonCode`, `DisconnectReasonCode` and so on), and both `encodePacket` and
+`decodePacket` refuse any other. `ReasonCode` holds every code by name, such as
+`ReasonCode.NOT_AUTHORIZED`.
+
 ```ts
 import { encodePacket, PacketType } from "@qualithm/mqtt-wire"
 
@@ -160,26 +166,110 @@ Close the transport in `onDisconnect` so the client reconnects and resends.
 const wire = new MqttWire(hooks, { pubackAfterDelivery: true })
 ```
 
-### Limit inbound publishes
+### Inbound topics
 
-`receiveMaximum` caps the QoS 1 and QoS 2 publishes a client may leave unacknowledged: QoS 1
-messages awaiting PUBACK plus QoS 2 identifiers awaiting PUBREL. One more ends the session with
-DISCONNECT 0x93. `maximumQoS` refuses any PUBLISH above it with DISCONNECT 0x9B. Advertise the same
-values in the CONNACK so clients stay within them.
+The wire checks every topic a client sends before your hooks see it, so `onPublish` never gets an
+empty topic or one with a wildcard, and `onSubscribe` and `onUnsubscribe` never get a malformed
+filter.
+
+| From the client                                  | MQTT 5.0                                  | MQTT 3.1.1        |
+| ------------------------------------------------ | ----------------------------------------- | ----------------- |
+| PUBLISH to a topic with `+` or `#`               | DISCONNECT 0x90                           | Connection closes |
+| PUBLISH with an empty topic                      | DISCONNECT 0x82, unless an alias is given | Connection closes |
+| SUBSCRIBE or UNSUBSCRIBE with a malformed filter | 0x8F for that filter; the others go ahead | Connection closes |
+
+On MQTT 5.0 the packet your hook gets leaves the malformed filters out. Answer the ones in it, and
+the wire puts 0x8F in the others' places.
+
+### Take over an existing session
+
+When a client connects with a client ID that is already connected, the server must disconnect the
+existing client. A device that loses its route and reconnects does this while its old socket still
+looks open. Each wire sees only its own connection, so this part is yours: keep the wire for each
+client ID, and call `takeover()` on the old one before you accept the new one.
 
 ```ts
-const wire = new MqttWire(
-  {
-    ...hooks,
-    onConnect: () => ({
-      type: PacketType.CONNACK,
-      sessionPresent: false,
-      reasonCode: 0x00,
-      properties: { receiveMaximum: 32, maximumQoS: 1 }
-    })
-  },
-  { receiveMaximum: 32, maximumQoS: 1 }
-)
+const sessions = new Map<string, MqttWire>()
+
+function serve(socket: net.Socket): void {
+  let clientId: string | undefined
+  const wire = new MqttWire({
+    onSend: (data) => {
+      socket.write(data)
+    },
+    onConnect: async (connect) => {
+      // Authenticate the client first, so a stranger can't end someone's session.
+      const existing = sessions.get(connect.clientId)
+      clientId = connect.clientId
+      sessions.set(clientId, wire)
+      await existing?.takeover()
+      return { type: PacketType.CONNACK, sessionPresent: false, reasonCode: 0x00 }
+    },
+    onDisconnect: (packet, reason) => {
+      // reason is a SessionTakenOverError after a takeover
+      if (clientId !== undefined && sessions.get(clientId) === wire) {
+        sessions.delete(clientId)
+      }
+      socket.end()
+    }
+  })
+  socket.on("data", (chunk) => void wire.receive(chunk))
+  socket.on("close", () => wire.reset())
+}
+```
+
+`takeover()` sends DISCONNECT 0x8E (Session taken over) on MQTT 5.0 and only closes on 3.1.1, then
+runs the old wire's `onDisconnect`. It waits at most `closeTimeoutMs` for a dead socket to take the
+DISCONNECT. The client didn't disconnect itself, so publish its will as for any lost connection.
+With more than one server process, the process that holds the old connection has to make the call.
+
+### Subscription Identifiers
+
+An MQTT 5.0 client may give a SUBSCRIBE an identifier, and the server must put it on every PUBLISH
+that matches the subscription. The wire does this for you: it records the identifier of each filter
+your SUBACK grants, drops it when the client unsubscribes or subscribes again without one, and
+`publish()` adds every identifier the topic matches. A shared subscription matches by the filter
+after its group.
+
+The wire knows only the subscriptions made on its own connection. When you resume a stored session
+(a CONNACK with `sessionPresent` true), or deliver for a subscription it can't see, pass
+`properties.subscriptionIdentifiers` to `publish()`; it then adds none of its own.
+
+To turn identifiers off, advertise `subscriptionIdentifiersAvailable: false` in your `onConnect`
+CONNACK. A SUBSCRIBE that carries one then ends the session with DISCONNECT 0xA1.
+
+### Server capabilities
+
+These options say what the server accepts. The wire enforces each one, and advertises it in the MQTT
+5.0 CONNACK your `onConnect` accepts with, so you don't repeat it there:
+
+| Option              | CONNACK property    | A client over it gets                                |
+| ------------------- | ------------------- | ---------------------------------------------------- |
+| `receiveMaximum`    | Receive Maximum     | DISCONNECT 0x93                                      |
+| `maximumQoS`        | Maximum QoS         | DISCONNECT 0x9B, or a CONNACK with 0x9B for its will |
+| `retainAvailable`   | Retain Available    | DISCONNECT 0x9A, or a CONNACK with 0x9A for its will |
+| `topicAliasMaximum` | Topic Alias Maximum | DISCONNECT 0x94                                      |
+| `maximumPacketSize` | Maximum Packet Size | DISCONNECT 0x95                                      |
+
+`receiveMaximum` counts the QoS 1 and QoS 2 publishes a client may leave unacknowledged: QoS 1
+messages awaiting PUBACK plus QoS 2 identifiers awaiting PUBREL.
+
+Your `onConnect` can advertise less for one client, and the wire then holds that session to it. It
+can't advertise more: a higher value is lowered to the option. Two cases differ. A
+`topicAliasMaximum` you leave unset takes whatever `onConnect` advertises, and aliases are off when
+that is nothing. A smaller Maximum Packet Size is advertised but not enforced, so
+`maximumPacketSize` stays the limit that closes the connection.
+
+An MQTT 3.1.1 CONNACK can't carry any of this, so a 3.1.1 session is held to the options alone, and
+closes with no reason given when a client goes over one.
+
+```ts
+const wire = new MqttWire(hooks, {
+  receiveMaximum: 32,
+  maximumQoS: 1,
+  retainAvailable: false,
+  topicAliasMaximum: 10
+})
 ```
 
 ### Bound decode memory
@@ -195,10 +285,11 @@ memory than its wire bytes. Three options bound what the wire decodes from a sin
 All three are unbounded by default. A packet over one is refused before the decoder allocates past
 the limit, so it never reaches a hook. On a connected MQTT 5.0 session the wire sends DISCONNECT
 0x95 (Packet too large) for `maximumPropertyBytes`, a byte limit, and 0x97 (Quota exceeded) for the
-two count limits, whose packets fit the size limit but ask for more than the server allows. A
-CONNECT or an MQTT 3.1.1 session is closed without one. Either way `onError` gets a `ProtocolError`
-with code `PROPERTIES_TOO_LARGE` or `QUOTA_EXCEEDED`, then `onDisconnect` runs. `decodePacket` and
-`decodeProperties` take the same bounds as a `DecodeLimits` argument.
+two count limits, whose packets fit the size limit but ask for more than the server allows. A 5.0
+CONNECT gets a CONNACK with that code, and an MQTT 3.1.1 session is closed without one. Either way
+`onError` gets a `ProtocolError` with code `PROPERTIES_TOO_LARGE` or `QUOTA_EXCEEDED`, then
+`onDisconnect` runs. `decodePacket` and `decodeProperties` take the same bounds as a `DecodeLimits`
+argument.
 
 ```ts
 const wire = new MqttWire(hooks, {
@@ -288,6 +379,19 @@ const wire = new MqttWire({
 })
 ```
 
+### Refused CONNECTs
+
+The wire answers a CONNECT it can't accept before your `onConnect` runs, then closes:
+
+| CONNECT                                                | Answer                                                |
+| ------------------------------------------------------ | ----------------------------------------------------- |
+| A protocol level other than 4 or 5, such as MQTT 3.1's | An MQTT 3.1.1 CONNACK with return code 0x01           |
+| MQTT 5.0 that is malformed or breaks the protocol      | A 5.0 CONNACK with 0x81, 0x82, 0x95 or 0x97           |
+| MQTT 3.1.1 that is malformed                           | None: MQTT 3.1.1 has the server close without CONNACK |
+
+`onError` gets the `ProtocolError` in each case, with code `UNSUPPORTED_PROTOCOL_VERSION` and reason
+0x84 for a level the wire doesn't support.
+
 ### Error Handling
 
 MqttWire uses lifecycle hooks for error reporting. `receive()` does not reject on protocol errors or
@@ -316,14 +420,42 @@ unacknowledged messages, or `PacketTooLargeError` when the PUBLISH is over its M
 Any other packet over that size drops its Reason String and User Properties; one that still doesn't
 fit ends the session like a hook error, with `PacketTooLargeError`.
 
+Every error the wire throws or reports is an `MqttWireError`, unless your own hook threw it. Branch
+on its `code`: the codes are stable, and messages may change in any release.
+
+| Code                           | When                                                             | What to do                                        |
+| ------------------------------ | ---------------------------------------------------------------- | ------------------------------------------------- |
+| `NOT_CONNECTED`                | The session isn't connected (`StateError`)                       | Wait for the client to connect                    |
+| `RECEIVE_MAXIMUM_EXCEEDED`     | The client holds its Receive Maximum of unacknowledged messages  | Retry once a PUBACK or PUBCOMP frees a slot       |
+| `MAXIMUM_PACKET_SIZE_EXCEEDED` | A packet is over the client's Maximum Packet Size                | Send less; `size` and `limit` say how much        |
+| `PACKET_ID_EXHAUSTED`          | All 65535 packet identifiers are in use                          | End the session; the client isn't answering       |
+| `INVALID_TOPIC`                | A topic name or filter breaks the topic rules                    | Fix the topic; from a client, it ends the session |
+| `INVALID_PACKET`               | A packet, or a hook's answer, breaks a rule for its sender       | Fix the caller                                    |
+| `VALUE_OUT_OF_RANGE`           | A number its field can't carry                                   | Fix the caller                                    |
+| `STRING_TOO_LONG`              | A string over 65,535 bytes                                       | Fix the caller                                    |
+| `BINARY_TOO_LONG`              | Binary data over 65,535 bytes                                    | Fix the caller                                    |
+| `PROTOCOL_ERROR`               | The client broke a rule of the protocol; `reasonCode` says which | None: the session has ended                       |
+| `TOPIC_ALIAS_INVALID`          | The client used a topic alias that is out of range or unknown    | None: the session has ended                       |
+| `CONNECTION_REFUSED`           | Your `onConnect` refused the client                              | None: the session has ended                       |
+| `PUBLISH_REFUSED`              | Your `onPublish` refused an MQTT 3.1.1 publish                   | None: the client resends when it reconnects       |
+| `CONNECT_TIMEOUT`              | No CONNECT was accepted in time                                  | None: the session has ended                       |
+| `KEEP_ALIVE_TIMEOUT`           | The client went silent                                           | None: the session has ended                       |
+| `SESSION_TAKEN_OVER`           | `takeover()` ended the session                                   | None: the new connection carries on               |
+
+A client's bytes that don't decode end the session with a `ProtocolError` whose code is the
+decoder's: `MALFORMED_PACKET`, `MALFORMED_VARINT`, `MALFORMED_UTF8`, `INVALID_PROPERTY_ID`,
+`PROTOCOL_ERROR`, `UNSUPPORTED_PROTOCOL_VERSION`, `PACKET_TOO_LARGE`, `PROPERTIES_TOO_LARGE` or
+`QUOTA_EXCEEDED`. `decodePacket` returns the same codes in its Result, and `INCOMPLETE` when it
+needs more bytes. `encodePacket` and the codec functions throw an `EncodeError`, a `RangeError` that
+carries one of the encode codes above; the wire rethrows it as an `MqttWireError` with the same
+code.
+
 ```ts
 import {
   decodeVariableByteInteger,
   MqttWire,
-  PacketTooLargeError,
+  MqttWireError,
   ProtocolError,
-  ReceiveMaximumExceededError,
-  StateError,
   type DecodeResult,
   type VarintDecodeValue
 } from "@qualithm/mqtt-wire"
@@ -338,10 +470,11 @@ const wire = new MqttWire({
   }),
 
   onError: (error) => {
-    // A ProtocolError carries an MQTT reason code. Errors from decoding inbound
-    // bytes also carry a stable code: an oversized frame has code
+    // A ProtocolError carries an MQTT reason code as well as its code. For
+    // bytes that don't decode: an oversized frame has code
     // "PACKET_TOO_LARGE" and reason 0x95, a packet over a decode limit has
-    // "PROPERTIES_TOO_LARGE" (0x95) or "QUOTA_EXCEEDED" (0x97), and other
+    // "PROPERTIES_TOO_LARGE" (0x95) or "QUOTA_EXCEEDED" (0x97), bytes the
+    // protocol doesn't allow there have "PROTOCOL_ERROR" (0x82), and other
     // malformed input has 0x81.
     if (error instanceof ProtocolError) {
       console.error(`protocol error: ${error.message}`, {
@@ -365,19 +498,24 @@ socket.on("data", (chunk: Buffer) => {
   })
 })
 
-// publish() throws StateError when called in the wrong state, and sends
-// nothing when the message breaks a limit the client set in CONNECT
+// publish() sends nothing when it throws
 try {
   await wire.publish("topic", payload, { qos: 1 })
 } catch (error) {
-  if (error instanceof StateError) {
-    console.error(`state error: ${error.message}`, { state: error.state })
-  } else if (error instanceof ReceiveMaximumExceededError) {
-    // The client holds its Receive Maximum of unacknowledged QoS 1 and 2
-    // messages; retry after a PUBACK or PUBCOMP frees a slot
-  } else if (error instanceof PacketTooLargeError) {
-    // The encoded PUBLISH is over the client's Maximum Packet Size
-    console.error(error.message, { size: error.size, limit: error.limit })
+  if (!(error instanceof MqttWireError)) {
+    throw error // your own onSend threw it
+  }
+  switch (error.code) {
+    case "RECEIVE_MAXIMUM_EXCEEDED":
+      // Transient: retry after a PUBACK or PUBCOMP frees a slot
+      break
+    case "NOT_CONNECTED":
+    case "PACKET_ID_EXHAUSTED":
+      // This session can't take the message
+      break
+    default:
+      // The message itself is wrong, so a retry fails the same way
+      console.error(`${error.code}: ${error.message}`)
   }
 }
 

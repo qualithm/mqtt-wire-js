@@ -760,7 +760,7 @@ export const malformedFixtures: MalformedFixture[] = [
     name: "CONNECT with invalid protocol level",
     bytes: fromHex("10 0c 00 04 4d 51 54 54 03 02 00 00 00 00 00"),
     version: "5.0",
-    expectedError: "PROTOCOL_ERROR",
+    expectedError: "UNSUPPORTED_PROTOCOL_VERSION",
     specRef: "§3.1.2.2"
   },
   {
