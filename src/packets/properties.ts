@@ -19,7 +19,14 @@ import {
   PROPERTY_ID_NAME,
   PropertyId
 } from "../constants.js"
-import { decodeError, type DecodeFailure, type DecodeResult, err, ok } from "../types.js"
+import {
+  type DecodeError,
+  decodeError,
+  type DecodeFailure,
+  type DecodeResult,
+  err,
+  ok
+} from "../types.js"
 import type {
   AuthProperties,
   ConnackProperties,
@@ -464,6 +471,35 @@ function checkValue(
 }
 
 /**
+ * Add a property to the block's map, a repeatable one as a list. The error is
+ * for one that may not repeat.
+ */
+function storeProperty(
+  properties: RawProperties,
+  id: number,
+  owner: PropertyOwner,
+  value: RawPropertyValue
+): DecodeError | undefined {
+  const existing = properties.get(id)
+  const isSubscriptionId = id === PropertyId.SUBSCRIPTION_IDENTIFIER
+  const repeatable =
+    id === PropertyId.USER_PROPERTY || (isSubscriptionId && owner === PacketType.PUBLISH)
+  if (existing !== undefined && !repeatable) {
+    return decodeError(
+      "PROTOCOL_ERROR",
+      `duplicate property id: ${String(id)}`,
+      isSubscriptionId ? "§3.8.2.1.2" : "§2.2.2.2"
+    )
+  }
+  if (existing !== undefined) {
+    ;(existing as RawPropertyValue[]).push(value)
+  } else {
+    properties.set(id, PROPERTY_META[id]?.multiple === true ? [value] : value)
+  }
+  return undefined
+}
+
+/**
  * Decode properties from a reader.
  *
  * @param reader - Reader positioned at the property length
@@ -560,44 +596,9 @@ export function decodeProperties(
       return forbidden
     }
 
-    if (meta.multiple === true) {
-      const existing = properties.get(id)
-      if (
-        existing !== undefined &&
-        id !== PropertyId.USER_PROPERTY &&
-        owner !== PacketType.PUBLISH
-      ) {
-        // Only a PUBLISH repeats the Subscription Identifier.
-        return err(
-          decodeError(
-            "PROTOCOL_ERROR",
-            `duplicate property id: ${String(id)}`,
-            "§3.8.2.1.2",
-            section.offset
-          )
-        )
-      }
-      if (existing !== undefined) {
-        if (Array.isArray(existing)) {
-          ;(existing as RawPropertyValue[]).push(valueResult.value)
-        } else {
-          properties.set(id, [existing, valueResult.value])
-        }
-      } else {
-        properties.set(id, [valueResult.value])
-      }
-    } else {
-      if (properties.has(id)) {
-        return err(
-          decodeError(
-            "PROTOCOL_ERROR",
-            `duplicate property id: ${String(id)}`,
-            "§2.2.2.2",
-            section.offset
-          )
-        )
-      }
-      properties.set(id, valueResult.value)
+    const repeated = storeProperty(properties, id, owner, valueResult.value)
+    if (repeated) {
+      return err({ ...repeated, offset: section.offset })
     }
   }
 
