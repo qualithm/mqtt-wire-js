@@ -103,6 +103,7 @@ export type DecodeErrorCode =
   | "MALFORMED_PACKET" // General packet structure error
   | "PACKET_TOO_LARGE" // Exceeds maximum packet size
   | "PROTOCOL_ERROR" // Protocol-level violation
+  | "UNSUPPORTED_PROTOCOL_VERSION" // CONNECT at a protocol level other than 4 or 5 (§3.1.2.2)
   | "INVALID_PROPERTY_ID" // Unknown or invalid property ID (§2.2.2.2)
   | "INVALID_TOPIC" // Topic validation failure
   | "INVALID_CLIENT_ID" // Client identifier validation failure
@@ -123,6 +124,8 @@ export type DecodeError = {
   readonly specRef?: string
   /** Byte offset where error occurred */
   readonly offset?: number
+  /** The protocol level a CONNECT that failed to decode asked for, once it was read */
+  readonly protocolLevel?: number
 }
 
 /**

@@ -41,7 +41,14 @@ import {
   type PublishOutcome
 } from "./state/types.js"
 import { validateTopicName } from "./topic.js"
-import type { DecodeError, DecodeErrorCode, ProtocolVersion, QoS, ReasonCode } from "./types.js"
+import {
+  type DecodeError,
+  type DecodeErrorCode,
+  PROTOCOL_LEVEL,
+  type ProtocolVersion,
+  type QoS,
+  type ReasonCode
+} from "./types.js"
 
 // -----------------------------------------------------------------------------
 // Errors
@@ -69,17 +76,24 @@ export class ProtocolError extends Error {
 const DECODE_REASON_CODES: Partial<Record<DecodeErrorCode, ReasonCode>> = {
   PACKET_TOO_LARGE: 0x95,
   PROPERTIES_TOO_LARGE: 0x95,
-  QUOTA_EXCEEDED: 0x97
+  PROTOCOL_ERROR: 0x82,
+  QUOTA_EXCEEDED: 0x97,
+  UNSUPPORTED_PROTOCOL_VERSION: 0x84
 }
 
 /**
  * Build a ProtocolError from a decode error, keeping its code.
  *
- * A packet or property block over a byte limit maps to 0x95 (Packet too
- * large, §3.1.2.11.4 / §4.13); one over a count limit (user properties,
- * subscription entries) maps to 0x97 (Quota exceeded), since its size is
- * within bounds but it asks for more of a resource than the server grants.
- * Every other decode failure maps to 0x81 (Malformed packet).
+ * - `PACKET_TOO_LARGE` and `PROPERTIES_TOO_LARGE`, over a byte limit: 0x95
+ *   (Packet too large, §3.1.2.11.4 / §4.13)
+ * - `PROTOCOL_ERROR`, well-formed bytes the protocol doesn't allow there, such
+ *   as a repeated property: 0x82 (Protocol Error, §4.13)
+ * - `QUOTA_EXCEEDED`, over a count limit (user properties, subscription
+ *   entries): 0x97 (Quota exceeded), since its size is within bounds but it
+ *   asks for more of a resource than the server grants
+ * - `UNSUPPORTED_PROTOCOL_VERSION`, a CONNECT at a level other than 4 or 5:
+ *   0x84 (Unsupported Protocol Version, §3.1.2.2)
+ * - any other code: 0x81 (Malformed Packet)
  */
 function protocolErrorFromDecode(error: DecodeError): ProtocolError {
   return new ProtocolError(error.message, DECODE_REASON_CODES[error.code] ?? 0x81, error.code)
@@ -593,7 +607,7 @@ export class MqttWire {
         this.decodeOptions
       )
       if (!decodeResult.ok) {
-        await this.handleProtocolError(protocolErrorFromDecode(decodeResult.error))
+        await this.handleDecodeError(decodeResult.error)
         break
       }
 
@@ -1403,29 +1417,64 @@ export class MqttWire {
   }
 
   /**
+   * End the session for a packet that didn't decode. The connection's first
+   * CONNECT is answered with a CONNACK where its version provides one: return
+   * code 0x01 for a level the server doesn't support (3.1.1 [MQTT-3.1.2-2]),
+   * or the reason code for a 5.0 CONNECT. A 3.1.1 CONNECT that doesn't conform
+   * gets none (3.1.1 [MQTT-3.1.4-1]).
+   */
+  private async handleDecodeError(decoding: DecodeError): Promise<void> {
+    const error = protocolErrorFromDecode(decoding)
+    const { code, protocolLevel } = decoding
+    const unsupported = code === "UNSUPPORTED_PROTOCOL_VERSION"
+    if (
+      this.state !== "awaiting-connect" ||
+      this.connectReceived ||
+      !(unsupported || protocolLevel === PROTOCOL_LEVEL["5.0"])
+    ) {
+      // Past the first CONNECT, another is a Protocol Error whatever its level
+      // [MQTT-3.1.0-2], and DISCONNECT has no 0x84.
+      await this.handleProtocolError(
+        unsupported ? new ProtocolError(error.message, 0x82, code) : error
+      )
+      return
+    }
+    // A client of an unknown version reads the CONNACK in its oldest form.
+    this.protocolVersion = unsupported ? "3.1.1" : "5.0"
+    await this.closeWithError(error, {
+      type: PacketType.CONNACK,
+      sessionPresent: false,
+      reasonCode: error.reasonCode
+    })
+  }
+
+  /**
    * End the session for `error`, once. The wire stops the keepalive and stops
    * reading before its first await, so a timer tick or a late chunk can't start
-   * a second close. On a connected 5.0 session it sends DISCONNECT with
-   * `reasonCode`, waiting at most `closeTimeoutMs` for `onSend`. Only then does
+   * a second close. On a connected 5.0 session it sends DISCONNECT with the
+   * reason code in `answer`; an `answer` that is a CONNACK goes out as it is.
+   * Either waits at most `closeTimeoutMs` for `onSend`. Only then does
    * `onError` run, so the hook may close the transport, and `onDisconnect`
    * runs last. Neither hook's throw escapes.
    */
-  private async closeWithError(error: Error, reasonCode: ReasonCode | undefined): Promise<void> {
+  private async closeWithError(
+    error: Error,
+    answer: ReasonCode | ConnackPacket | undefined
+  ): Promise<void> {
     if (this.closing || this.sessionEnded) {
       return
     }
     this.closing = true
     this.hookAbort.abort()
     const { generation } = this
-    const sendDisconnect =
-      reasonCode !== undefined && this.state === "connected" && this.protocolVersion === "5.0"
+    const final = typeof answer === "number" ? this.disconnectFor(answer) : answer
     this.stopKeepalive()
     this.state = "disconnecting"
 
-    if (sendDisconnect) {
-      await this.sendFinal({ type: PacketType.DISCONNECT, reasonCode })
+    if (final !== undefined) {
+      await this.sendFinal(final)
       if (generation !== this.generation) {
-        // reset() ended this session while the DISCONNECT was in flight.
+        // reset() ended this session while its last packet was in flight.
         return
       }
     }
@@ -1439,10 +1488,22 @@ export class MqttWire {
     }
   }
 
+  /** The DISCONNECT that gives the client `reasonCode`, or undefined when it can't be told. */
+  private disconnectFor(reasonCode: ReasonCode): DisconnectPacket | undefined {
+    return this.state === "connected" && this.protocolVersion === "5.0"
+      ? { type: PacketType.DISCONNECT, reasonCode }
+      : undefined
+  }
+
   /** Send the session's last packet, giving up after `closeTimeoutMs`; errors are dropped. */
-  private async sendFinal(packet: DisconnectPacket): Promise<void> {
+  private async sendFinal(packet: DisconnectPacket | ConnackPacket): Promise<void> {
     try {
-      await this.withinCloseTimeout(this.sendPacket(packet))
+      // A refusing CONNACK is the only packet of its session, so no batch holds any before it.
+      const sending =
+        packet.type === PacketType.CONNACK
+          ? this.transmit([this.encodeWithinClientLimit(packet)])
+          : this.sendPacket(packet)
+      await this.withinCloseTimeout(sending)
     } catch {
       // The transport is going away; the close still happens.
     }
