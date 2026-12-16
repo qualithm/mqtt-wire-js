@@ -321,6 +321,17 @@ export type MqttWireOptions = {
    */
   readonly maximumPacketSize?: number
   /**
+   * The most bytes `receive()` holds behind an earlier call that is still
+   * waiting on a hook. Over it, the session ends with DISCONNECT 0x97 (Quota
+   * exceeded) on a connected MQTT 5.0 session, and closes otherwise, and the
+   * waiting bytes are dropped, so a client that keeps sending while a hook is
+   * slow can't grow memory without limit. Read `queuedBytes` to pause the
+   * transport before that. A positive integer or `Infinity`; the constructor
+   * throws a `RangeError` otherwise. Default 16 MiB, or `maximumPacketSize` when
+   * that is set higher.
+   */
+  readonly maximumQueuedBytes?: number
+  /**
    * The highest topic alias the server accepts in a PUBLISH from the client;
    * the client's own Topic Alias Maximum, from its CONNECT, governs the aliases
    * the server sends. A PUBLISH above it ends the session with DISCONNECT 0x94
@@ -475,6 +486,7 @@ export const DEFAULT_WIRE_OPTIONS: Required<
   Omit<MqttWireOptions, "serverKeepAlive" | "topicAliasMaximum">
 > = {
   maximumPacketSize: 268435455, // MAX_VARIABLE_BYTE_INTEGER
+  maximumQueuedBytes: 16 * 1024 * 1024,
   keepAliveMultiplier: 1.5,
   retryInterval: 5000,
   maxRetries: 3,
