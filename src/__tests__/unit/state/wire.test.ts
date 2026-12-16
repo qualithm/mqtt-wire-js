@@ -5752,3 +5752,110 @@ describe("MqttWire error codes", () => {
     )
   })
 })
+
+describe("MqttWire queued input", () => {
+  const PUBLISH = encodePacket({
+    type: PacketType.PUBLISH,
+    topic: "t",
+    qos: 0,
+    retain: false,
+    dup: false,
+    payload: new Uint8Array(96)
+  })
+
+  /** A connected wire whose onPublish waits until released. */
+  async function held(
+    version: "3.1.1" | "5.0",
+    options: MqttWireOptions
+  ): Promise<{
+    wire: MqttWire
+    release: () => void
+    onPublish: Mock
+    onError: Mock
+    onDisconnect: Mock
+    sentPackets: Uint8Array[]
+  }> {
+    let release: () => void = () => undefined
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const onPublish = vi.fn(async () => gate)
+    const onError = vi.fn()
+    const onDisconnect = vi.fn()
+    const { wire, sentPackets } = createWire({ onPublish, onError, onDisconnect }, options)
+    await connectClient(wire, { protocolVersion: version })
+    sentPackets.length = 0
+    return { wire, release, onPublish, onError, onDisconnect, sentPackets }
+  }
+
+  it.each([
+    ["5.0", [[0xe0, 0x01, 0x97]]],
+    ["3.1.1", []]
+  ] as const)("ends a %s session past maximumQueuedBytes and drops it", async (version, sent) => {
+    const { wire, release, onPublish, onError, onDisconnect, sentPackets } = await held(version, {
+      maximumQueuedBytes: PUBLISH.length * 2
+    })
+
+    const calls = [1, 2, 3].map(async () => wire.receive(PUBLISH))
+    expect(wire.queuedBytes).toBe(PUBLISH.length * 2)
+    expect(wire.isConnected).toBe(true)
+    calls.push(wire.receive(PUBLISH))
+    await Promise.all(calls.slice(1))
+
+    expect(wire.connectionState).toBe("disconnected")
+    expect(wire.queuedBytes).toBe(0)
+    expect(sentPackets.map((bytes) => [...bytes])).toEqual(sent)
+    expect(onError).toHaveBeenCalledTimes(1)
+    expect(onError).toHaveBeenCalledWith(
+      expect.objectContaining({ reasonCode: 0x97, code: "QUOTA_EXCEEDED" })
+    )
+    expect(onDisconnect).toHaveBeenCalledTimes(1)
+
+    release()
+    await Promise.all(calls)
+    expect(onPublish).toHaveBeenCalledTimes(1)
+  })
+
+  it("handles what waited, in order, when it stays within the bound", async () => {
+    const { wire, release, onPublish } = await held("5.0", {
+      maximumQueuedBytes: PUBLISH.length * 2
+    })
+    const calls = [1, 2, 3].map(async () => wire.receive(PUBLISH))
+    release()
+    await Promise.all(calls)
+
+    expect(onPublish).toHaveBeenCalledTimes(3)
+    expect(wire.queuedBytes).toBe(0)
+    expect(wire.isConnected).toBe(true)
+  })
+
+  it("doesn't count a chunk that nothing holds up", async () => {
+    const { wire, release, onPublish } = await held("5.0", { maximumQueuedBytes: 1 })
+    release()
+    await wire.receive(PUBLISH)
+    expect(onPublish).toHaveBeenCalledTimes(1)
+    expect(wire.isConnected).toBe(true)
+  })
+
+  it("forgets the count on reset()", async () => {
+    const { wire, release } = await held("5.0", {})
+    const calls = [1, 2].map(async () => wire.receive(PUBLISH))
+    expect(wire.queuedBytes).toBe(PUBLISH.length)
+    wire.reset()
+    expect(wire.queuedBytes).toBe(0)
+    release()
+    await Promise.all(calls)
+    expect(wire.queuedBytes).toBe(0)
+  })
+
+  it("holds 16 MiB by default, or a larger maximumPacketSize", () => {
+    const bound = (options: MqttWireOptions): number =>
+      (createWire({}, options).wire as unknown as { options: { maximumQueuedBytes: number } })
+        .options.maximumQueuedBytes
+    expect(bound({})).toBe(16 * 1024 * 1024)
+    expect(bound({ maximumPacketSize: 1024 })).toBe(16 * 1024 * 1024)
+    expect(bound({ maximumPacketSize: 32 * 1024 * 1024 })).toBe(32 * 1024 * 1024)
+    expect(bound({ maximumQueuedBytes: 100 })).toBe(100)
+    expect(() => bound({ maximumQueuedBytes: 0 })).toThrow(RangeError)
+  })
+})

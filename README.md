@@ -299,6 +299,26 @@ const wire = new MqttWire(hooks, {
 })
 ```
 
+### Bound queued input
+
+The wire handles one chunk at a time, so what arrives while a hook is running waits in memory. It
+holds at most `maximumQueuedBytes` (16 MiB by default, or `maximumPacketSize` when you set that
+higher). More than that ends the session with DISCONNECT 0x97 (Quota exceeded) on MQTT 5.0, and a
+plain close otherwise, and drops what was waiting. `onError` gets a `ProtocolError` with code
+`QUOTA_EXCEEDED`.
+
+To slow a client down instead, stop reading from the transport while `queuedBytes` is high:
+
+```ts
+socket.on("data", (chunk) => {
+  const handled = wire.receive(chunk)
+  if (wire.queuedBytes > 1024 * 1024) {
+    socket.pause()
+    void handled.finally(() => socket.resume())
+  }
+})
+```
+
 ### Bound idle connections
 
 A connection must get its CONNECT accepted within `connectTimeoutMs` (10000 ms by default). The
