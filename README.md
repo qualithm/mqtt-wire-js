@@ -219,6 +219,10 @@ Any packet other than CONNECT before it ends the session as a protocol error (0x
 sent back. A packet that arrives while `onConnect` is still running waits for it, and is handled
 only if the CONNECT is accepted.
 
+The keepalive window, 1.5 times the session's keepalive, restarts only when a whole packet arrives
+from the client. What the server sends and the bytes of an unfinished packet don't restart it, so a
+half-open connection times out however much you publish to it.
+
 A client's keepAlive of 0 turns keepalive off. Set `serverKeepAlive` (in seconds, an integer from 1
 to 65535) to hold every session to a keepalive: a CONNECT asking for 0 or for more gets this value
 instead, sent as Server Keep Alive in the MQTT 5.0 CONNACK and enforced on every version. A Server
