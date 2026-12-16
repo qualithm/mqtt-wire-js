@@ -162,6 +162,20 @@ it reconnects, so on 3.1.1 a refusal ends the session like a throw: no acknowled
 DISCONNECT, and `onError` and `onDisconnect` get a `ProtocolError` with the outcome's reason code.
 Close the transport in `onDisconnect` so the client reconnects and resends.
 
+A message that would be refused every time would then have a 3.1.1 client reconnect and resend it
+for ever. The outcome's `mqtt311` field chooses what a refusal does there; MQTT 5.0 ignores it:
+
+| `mqtt311`           | On MQTT 3.1.1                                 | Use it for                                 |
+| ------------------- | --------------------------------------------- | ------------------------------------------ |
+| `"close"` (default) | Closes the connection with no acknowledgement | A failure that may pass, such as an outage |
+| `"ack"`             | Sends PUBACK or PUBREC, and drops the message | A permanent one, such as a forbidden topic |
+| `"withhold"`        | Sends nothing and keeps the session           | A message to have again on reconnect       |
+
+```ts
+const onPublish: OnPublishHook = (packet) =>
+  isAllowed(packet.topic) ? store(packet) : { reasonCode: 0x90, mqtt311: "ack" }
+```
+
 ```ts
 const wire = new MqttWire(hooks, { pubackAfterDelivery: true })
 ```
