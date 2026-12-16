@@ -8,6 +8,24 @@
 
 import { BinaryReader } from "../codec/reader.js"
 import { PacketType } from "../constants.js"
+import {
+  AUTH_REASON_CODES,
+  type AuthReasonCode,
+  CONNACK_REASON_CODES,
+  type ConnackReasonCode,
+  DISCONNECT_REASON_CODES,
+  type DisconnectReasonCode,
+  isReasonCodeIn,
+  PUBACK_REASON_CODES,
+  type PubackReasonCode,
+  PUBREL_REASON_CODES,
+  type PubrelReasonCode,
+  SUBACK_REASON_CODES,
+  SUBACK_RETURN_CODES_311,
+  type SubackReasonCode,
+  UNSUBACK_REASON_CODES,
+  type UnsubackReasonCode
+} from "../reason-codes.js"
 import { SHARED_SUBSCRIPTION_PREFIX } from "../topic.js"
 import {
   decodeError,
@@ -102,6 +120,29 @@ function readPacketId(reader: BinaryReader): DecodeResult<number> {
     return err(decodeError("PROTOCOL_ERROR", "packet identifier must not be 0", "§2.2.1"))
   }
   return packetId
+}
+
+/** Read a reason code, refusing one the packet's table doesn't list. */
+function readReasonCode<T extends ReasonCode>(
+  reader: BinaryReader,
+  table: readonly T[],
+  specRef: string
+): DecodeResult<T> {
+  const code = reader.readUint8()
+  if (!code.ok) {
+    return code
+  }
+  const { value } = code
+  if (!isReasonCodeIn(table, value)) {
+    return err(
+      decodeError(
+        "MALFORMED_PACKET",
+        `reason code 0x${value.toString(16).padStart(2, "0")} is not valid in this packet`,
+        specRef
+      )
+    )
+  }
+  return ok(value)
 }
 
 /** The QoS a 2-bit field holds, or a decode error for the undefined value 3. */
@@ -378,7 +419,7 @@ function decodeConnectBody(
  * @param returnCode - the 3.1.1 return code on the wire
  * @returns the 5.0 reason code, or undefined for a reserved return code
  */
-function connackReasonCode50(returnCode: number): ReasonCode | undefined {
+function connackReasonCode50(returnCode: number): ConnackReasonCode | undefined {
   switch (returnCode) {
     case 0x00: // Connection accepted
       return 0x00
@@ -395,6 +436,25 @@ function connackReasonCode50(returnCode: number): ReasonCode | undefined {
     default:
       return undefined
   }
+}
+
+/** Read an MQTT 3.1.1 CONNACK return code as its 5.0 reason code. */
+function readConnackReturnCode(reader: BinaryReader): DecodeResult<ConnackReasonCode> {
+  const returnCode = reader.readUint8()
+  if (!returnCode.ok) {
+    return returnCode
+  }
+  const mapped = connackReasonCode50(returnCode.value)
+  if (mapped === undefined) {
+    return err(
+      decodeError(
+        "MALFORMED_PACKET",
+        `connack return code 0x${returnCode.value.toString(16)} is reserved`,
+        "§3.2.2.3"
+      )
+    )
+  }
+  return ok(mapped)
 }
 
 /**
@@ -422,26 +482,13 @@ function decodeConnack(
     return err(decodeError("MALFORMED_PACKET", "connack flags reserved bits must be 0", "§3.2.2.1"))
   }
 
-  // Reason code
-  const reasonCodeResult = reader.readUint8()
-  if (!reasonCodeResult.ok) {
-    return reasonCodeResult
-  }
-  let reasonCode: ReasonCode
-  if (version === "5.0") {
-    reasonCode = reasonCodeResult.value as ReasonCode
-  } else {
-    const mapped = connackReasonCode50(reasonCodeResult.value)
-    if (mapped === undefined) {
-      return err(
-        decodeError(
-          "MALFORMED_PACKET",
-          `connack return code 0x${reasonCodeResult.value.toString(16)} is reserved`,
-          "§3.2.2.3"
-        )
-      )
-    }
-    reasonCode = mapped
+  // Reason code; a 3.1.1 return code is reported as its 5.0 equivalent
+  const reasonCode =
+    version === "5.0"
+      ? readReasonCode(reader, CONNACK_REASON_CODES, "§3.2.2.2")
+      : readConnackReturnCode(reader)
+  if (!reasonCode.ok) {
+    return reasonCode
   }
 
   // Properties (5.0 only)
@@ -459,7 +506,7 @@ function decodeConnack(
   const packet: ConnackPacket = {
     type: PacketType.CONNACK,
     sessionPresent,
-    reasonCode,
+    reasonCode: reasonCode.value,
     properties
   }
 
@@ -579,16 +626,16 @@ function decodePuback(
     return packetIdResult
   }
 
-  let reasonCode: ReasonCode | undefined
+  let reasonCode: PubackReasonCode | undefined
   let properties: PubackPacket["properties"]
 
   // 5.0: reason code and properties are optional
   if (version === "5.0" && remainingLength > 2) {
-    const reasonCodeResult = reader.readUint8()
+    const reasonCodeResult = readReasonCode(reader, PUBACK_REASON_CODES, "§3.4.2.1")
     if (!reasonCodeResult.ok) {
       return reasonCodeResult
     }
-    reasonCode = reasonCodeResult.value as ReasonCode
+    reasonCode = reasonCodeResult.value
 
     if (remainingLength > 3) {
       const propsResult = decodeProperties(reader, PacketType.PUBACK, options)
@@ -625,15 +672,15 @@ function decodePubrec(
     return packetIdResult
   }
 
-  let reasonCode: ReasonCode | undefined
+  let reasonCode: PubackReasonCode | undefined
   let properties: PubrecPacket["properties"]
 
   if (version === "5.0" && remainingLength > 2) {
-    const reasonCodeResult = reader.readUint8()
+    const reasonCodeResult = readReasonCode(reader, PUBACK_REASON_CODES, "§3.5.2.1")
     if (!reasonCodeResult.ok) {
       return reasonCodeResult
     }
-    reasonCode = reasonCodeResult.value as ReasonCode
+    reasonCode = reasonCodeResult.value
 
     if (remainingLength > 3) {
       const propsResult = decodeProperties(reader, PacketType.PUBREC, options)
@@ -670,15 +717,15 @@ function decodePubrel(
     return packetIdResult
   }
 
-  let reasonCode: ReasonCode | undefined
+  let reasonCode: PubrelReasonCode | undefined
   let properties: PubrelPacket["properties"]
 
   if (version === "5.0" && remainingLength > 2) {
-    const reasonCodeResult = reader.readUint8()
+    const reasonCodeResult = readReasonCode(reader, PUBREL_REASON_CODES, "§3.6.2.1")
     if (!reasonCodeResult.ok) {
       return reasonCodeResult
     }
-    reasonCode = reasonCodeResult.value as ReasonCode
+    reasonCode = reasonCodeResult.value
 
     if (remainingLength > 3) {
       const propsResult = decodeProperties(reader, PacketType.PUBREL, options)
@@ -715,15 +762,15 @@ function decodePubcomp(
     return packetIdResult
   }
 
-  let reasonCode: ReasonCode | undefined
+  let reasonCode: PubrelReasonCode | undefined
   let properties: PubcompPacket["properties"]
 
   if (version === "5.0" && remainingLength > 2) {
-    const reasonCodeResult = reader.readUint8()
+    const reasonCodeResult = readReasonCode(reader, PUBREL_REASON_CODES, "§3.7.2.1")
     if (!reasonCodeResult.ok) {
       return reasonCodeResult
     }
-    reasonCode = reasonCodeResult.value as ReasonCode
+    reasonCode = reasonCodeResult.value
 
     if (remainingLength > 3) {
       const propsResult = decodeProperties(reader, PacketType.PUBCOMP, options)
@@ -920,15 +967,17 @@ function decodeSuback(
   }
 
   // Payload - reason codes
-  const reasonCodes: ReasonCode[] = []
+  const reasonCodes: SubackReasonCode[] = []
   const endOffset = startOffset + remainingLength
 
+  const table: readonly SubackReasonCode[] =
+    version === "5.0" ? SUBACK_REASON_CODES : SUBACK_RETURN_CODES_311
   while (reader.offset < endOffset) {
-    const code = reader.readUint8()
+    const code = readReasonCode(reader, table, "§3.9.3")
     if (!code.ok) {
       return code
     }
-    reasonCodes.push(code.value as ReasonCode)
+    reasonCodes.push(code.value)
   }
 
   return ok({
@@ -1042,7 +1091,7 @@ function decodeUnsuback(
 
   // Properties (5.0 only)
   let properties: UnsubackPacket["properties"]
-  let reasonCodes: ReasonCode[] | undefined
+  let reasonCodes: UnsubackReasonCode[] | undefined
 
   if (version === "5.0") {
     const propsResult = decodeProperties(reader, PacketType.UNSUBACK, options)
@@ -1058,11 +1107,11 @@ function decodeUnsuback(
     const endOffset = startOffset + remainingLength
 
     while (reader.offset < endOffset) {
-      const code = reader.readUint8()
+      const code = readReasonCode(reader, UNSUBACK_REASON_CODES, "§3.11.3")
       if (!code.ok) {
         return code
       }
-      reasonCodes.push(code.value as ReasonCode)
+      reasonCodes.push(code.value)
     }
   }
 
@@ -1116,15 +1165,15 @@ function decodeDisconnect(
   }
 
   // 5.0: reason code and properties
-  let reasonCode: ReasonCode | undefined
+  let reasonCode: DisconnectReasonCode | undefined
   let properties: DisconnectPacket["properties"]
 
   if (remainingLength > 0) {
-    const reasonCodeResult = reader.readUint8()
+    const reasonCodeResult = readReasonCode(reader, DISCONNECT_REASON_CODES, "§3.14.2.1")
     if (!reasonCodeResult.ok) {
       return reasonCodeResult
     }
-    reasonCode = reasonCodeResult.value as ReasonCode
+    reasonCode = reasonCodeResult.value
 
     if (remainingLength > 1) {
       const propsResult = decodeProperties(reader, PacketType.DISCONNECT, options)
@@ -1160,15 +1209,15 @@ function decodeAuth(
   remainingLength: number,
   options: DecodeOptions
 ): DecodeResult<AuthPacket> {
-  let reasonCode: ReasonCode = 0x00
+  let reasonCode: AuthReasonCode = 0x00
   let properties: AuthPacket["properties"]
 
   if (remainingLength > 0) {
-    const reasonCodeResult = reader.readUint8()
+    const reasonCodeResult = readReasonCode(reader, AUTH_REASON_CODES, "§3.15.2.1")
     if (!reasonCodeResult.ok) {
       return reasonCodeResult
     }
-    reasonCode = reasonCodeResult.value as ReasonCode
+    reasonCode = reasonCodeResult.value
 
     if (remainingLength > 1) {
       const propsResult = decodeProperties(reader, PacketType.AUTH, options)

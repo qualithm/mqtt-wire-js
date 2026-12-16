@@ -14,6 +14,7 @@ import type {
   UnsubackPacket,
   UnsubscribePacket
 } from "../packets/types.js"
+import type { PubackReasonCode } from "../reason-codes.js"
 import type { QoS, ReasonCode } from "../types.js"
 
 // -----------------------------------------------------------------------------
@@ -178,7 +179,8 @@ export type HookContext = {
  * Hook called when client sends CONNECT.
  *
  * Validates the connection request and returns CONNACK.
- * Throw an error to reject the connection.
+ * Throw an error to reject the connection. A CONNACK the specification forbids,
+ * such as one with a reason code CONNACK doesn't define, rejects it the same way.
  */
 export type OnConnectHook = (
   packet: ConnectPacket,
@@ -190,7 +192,7 @@ export type OnConnectHook = (
  */
 export type PublishOutcome = {
   /** PUBACK or PUBREC reason code; 0x80 or above tells the client the message was not accepted */
-  readonly reasonCode: ReasonCode
+  readonly reasonCode: PubackReasonCode
   /** Human-readable reason, sent as the PUBACK's or PUBREC's reason string (5.0) */
   readonly reasonString?: string
 }

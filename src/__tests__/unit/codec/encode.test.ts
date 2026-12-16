@@ -25,7 +25,7 @@ import type {
   UnsubackPacket,
   UnsubscribePacket
 } from "../../../packets/types.js"
-import type { ReasonCode } from "../../../types.js"
+import type { ConnackReasonCode } from "../../../reason-codes.js"
 
 describe("encodePacket", () => {
   describe("CONNECT [§3.1]", () => {
@@ -159,7 +159,7 @@ describe("encodePacket", () => {
     })
 
     it("encodes a 3.1.1 CONNACK with its return code, not a 5.0 reason code", () => {
-      const cases: [ReasonCode, number][] = [
+      const cases: [ConnackReasonCode, number][] = [
         [0x00, 0x00],
         [0x84, 0x01],
         [0x85, 0x02],
@@ -181,13 +181,12 @@ describe("encodePacket", () => {
       }
     })
 
-    it("never passes a 3.1.1 return code through, so a non-zero code still refuses", () => {
+    it("never passes a 3.1.1 return code through: its input is always a 5.0 code", () => {
       for (const code of [0x01, 0x02, 0x03, 0x04, 0x05]) {
-        const bytes = encodePacket(
-          { type: PacketType.CONNACK, sessionPresent: false, reasonCode: code as ReasonCode },
-          "3.1.1"
-        )
-        expect(bytes[3]).toBe(0x03)
+        const reasonCode = code as ConnackReasonCode
+        expect(() =>
+          encodePacket({ type: PacketType.CONNACK, sessionPresent: false, reasonCode }, "3.1.1")
+        ).toThrow("is not valid in connack")
       }
     })
   })

@@ -9,6 +9,17 @@
 import { checkRange, EncodeError } from "../codec/errors.js"
 import { BinaryWriter } from "../codec/writer.js"
 import { MAX_PACKET_ID, MIN_PACKET_ID, PacketType } from "../constants.js"
+import {
+  AUTH_REASON_CODES,
+  CONNACK_REASON_CODES,
+  DISCONNECT_REASON_CODES,
+  isReasonCodeIn,
+  PUBACK_REASON_CODES,
+  PUBREL_REASON_CODES,
+  type ReasonCode,
+  SUBACK_REASON_CODES,
+  UNSUBACK_REASON_CODES
+} from "../reason-codes.js"
 import { PROTOCOL_LEVEL, type ProtocolVersion } from "../types.js"
 import {
   buildAuthProperties,
@@ -53,6 +64,41 @@ function requirePacket(valid: boolean, message: string, specRef: string): void {
   if (!valid) {
     throw new EncodeError("INVALID_PACKET", message, specRef)
   }
+}
+
+/** A packet's reason codes, its name, and the section that lists them. */
+type ReasonCodeTable = {
+  readonly codes: readonly ReasonCode[]
+  readonly name: string
+  readonly specRef: string
+}
+
+const CONNACK_TABLE = { codes: CONNACK_REASON_CODES, name: "connack", specRef: "§3.2.2.2" }
+const ACK_TABLES = {
+  [PacketType.PUBACK]: { codes: PUBACK_REASON_CODES, name: "puback", specRef: "§3.4.2.1" },
+  [PacketType.PUBREC]: { codes: PUBACK_REASON_CODES, name: "pubrec", specRef: "§3.5.2.1" },
+  [PacketType.PUBREL]: { codes: PUBREL_REASON_CODES, name: "pubrel", specRef: "§3.6.2.1" },
+  [PacketType.PUBCOMP]: { codes: PUBREL_REASON_CODES, name: "pubcomp", specRef: "§3.7.2.1" }
+}
+const SUBACK_TABLE = { codes: SUBACK_REASON_CODES, name: "suback", specRef: "§3.9.3" }
+const UNSUBACK_TABLE = { codes: UNSUBACK_REASON_CODES, name: "unsuback", specRef: "§3.11.3" }
+const DISCONNECT_TABLE = {
+  codes: DISCONNECT_REASON_CODES,
+  name: "disconnect",
+  specRef: "§3.14.2.1"
+}
+const AUTH_TABLE = { codes: AUTH_REASON_CODES, name: "auth", specRef: "§3.15.2.1" }
+
+/**
+ * Refuse a reason code the packet's 5.0 table doesn't list. Packets hold 5.0
+ * codes at both versions, so a 3.1.1 one is checked before it is mapped.
+ */
+function requireReasonCode(table: ReasonCodeTable, code: number): void {
+  requirePacket(
+    isReasonCodeIn(table.codes, code),
+    `reasonCode ${String(code)} is not valid in ${table.name}`,
+    table.specRef
+  )
 }
 
 /** Write a packet identifier, which is never 0 [MQTT-2.2.1-3]. */
@@ -219,6 +265,7 @@ function encodeConnack(packet: ConnackPacket, version: ProtocolVersion): Uint8Ar
   const writer = new BinaryWriter()
   const tempWriter = new BinaryWriter()
 
+  requireReasonCode(CONNACK_TABLE, packet.reasonCode)
   // A refusal never reports a session (5.0 [MQTT-3.2.2-6], 3.1.1 [MQTT-3.2.2-4])
   requirePacket(
     !packet.sessionPresent || packet.reasonCode === 0x00,
@@ -236,8 +283,7 @@ function encodeConnack(packet: ConnackPacket, version: ProtocolVersion): Uint8Ar
   tempWriter.writeUint8(packet.sessionPresent ? 0x01 : 0x00)
   // Reason code
   tempWriter.writeUint8(
-    version === "5.0" ? packet.reasonCode : connackReturnCode311(packet.reasonCode),
-    "reasonCode"
+    version === "5.0" ? packet.reasonCode : connackReturnCode311(packet.reasonCode)
   )
 
   // Properties (5.0 only)
@@ -348,12 +394,14 @@ function encodePubAckType(
   // PUBREL has fixed header flags of 0x02
   const flags = packetType === PacketType.PUBREL ? 0x02 : 0x00
 
+  const reasonCode = packet.reasonCode ?? 0x00
+  requireReasonCode(ACK_TABLES[packetType], reasonCode)
+
   // Packet identifier
   writePacketId(tempWriter, packet.packetId)
 
   // For 5.0, include reason code and properties if present
   if (version === "5.0") {
-    const reasonCode = packet.reasonCode ?? 0x00
     const hasProperties =
       packet.properties !== undefined &&
       (packet.properties.reasonString !== undefined ||
@@ -362,7 +410,7 @@ function encodePubAckType(
 
     // Only include reason code if non-zero or has properties
     if (reasonCode !== 0x00 || hasProperties) {
-      tempWriter.writeUint8(reasonCode, "reasonCode")
+      tempWriter.writeUint8(reasonCode)
 
       if (hasProperties) {
         const rawProps = buildPubAckProperties(packet.properties)
@@ -497,7 +545,8 @@ function encodeSuback(packet: SubackPacket, version: ProtocolVersion): Uint8Arra
 
   // Payload - reason codes; 3.1.1 has a single failure code, 0x80 (§3.9.3)
   for (const code of packet.reasonCodes) {
-    tempWriter.writeUint8(version !== "5.0" && code >= 0x80 ? 0x80 : code, "reasonCode")
+    requireReasonCode(SUBACK_TABLE, code)
+    tempWriter.writeUint8(version !== "5.0" && code >= 0x80 ? 0x80 : code)
   }
 
   const remainingLength = tempWriter.length
@@ -591,7 +640,8 @@ function encodeUnsuback(packet: UnsubackPacket, version: ProtocolVersion): Uint8
       "§3.11.3"
     )
     for (const code of reasonCodes) {
-      tempWriter.writeUint8(code, "reasonCode")
+      requireReasonCode(UNSUBACK_TABLE, code)
+      tempWriter.writeUint8(code)
     }
   }
 
@@ -662,6 +712,7 @@ function encodeDisconnect(
   // 5.0 DISCONNECT
   const tempWriter = new BinaryWriter()
   const reasonCode = packet.reasonCode ?? 0x00
+  requireReasonCode(DISCONNECT_TABLE, reasonCode)
   const hasProperties =
     packet.properties !== undefined &&
     (packet.properties.sessionExpiryInterval !== undefined ||
@@ -672,7 +723,7 @@ function encodeDisconnect(
 
   // Omit reason code and properties if both are default
   if (reasonCode !== 0x00 || hasProperties) {
-    tempWriter.writeUint8(reasonCode, "reasonCode")
+    tempWriter.writeUint8(reasonCode)
 
     if (hasProperties) {
       const rawProps = buildDisconnectProperties(packet.properties)
@@ -708,6 +759,7 @@ function encodeAuth(packet: AuthPacket, version: ProtocolVersion): Uint8Array {
   const tempWriter = new BinaryWriter()
 
   const { reasonCode } = packet
+  requireReasonCode(AUTH_TABLE, reasonCode)
   const hasProperties =
     packet.properties !== undefined &&
     (packet.properties.authenticationMethod !== undefined ||
@@ -718,7 +770,7 @@ function encodeAuth(packet: AuthPacket, version: ProtocolVersion): Uint8Array {
 
   // Can omit reason code and properties if reason code is 0x00 and no properties
   if (reasonCode !== 0x00 || hasProperties) {
-    tempWriter.writeUint8(reasonCode, "reasonCode")
+    tempWriter.writeUint8(reasonCode)
 
     if (hasProperties) {
       const rawProps = buildAuthProperties(packet.properties)
@@ -764,7 +816,7 @@ export type EncodeOptions = {
  * @returns Encoded packet bytes
  * @throws {EncodeError} when the packet is one the specification forbids sending, such as a
  *   QoS 1 or 2 PUBLISH with no packet identifier or an empty SUBSCRIBE, or a number isn't an
- *   integer its field can carry, or `version` disagrees with a CONNECT's `protocolVersion`
+ *   integer its field can carry, a reason code isn't in the packet's table, or `version` disagrees with a CONNECT's `protocolVersion`
  *
  * @example
  * ```ts

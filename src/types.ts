@@ -4,6 +4,10 @@
  * @packageDocumentation
  */
 
+import type { ReasonCode } from "./reason-codes.js"
+
+export type { ReasonCode } from "./reason-codes.js"
+
 // -----------------------------------------------------------------------------
 // Protocol Version
 // -----------------------------------------------------------------------------
@@ -164,61 +168,6 @@ export function decodeError(
 // -----------------------------------------------------------------------------
 // Reason Codes
 // -----------------------------------------------------------------------------
-
-/**
- * MQTT 5.0 reason codes used across multiple packet types.
- *
- * Reason codes indicate the result of an operation. Values 0x00-0x7F
- * indicate success or normal conditions; 0x80+ indicate errors.
- *
- * @see MQTT 5.0 §2.4
- */
-export type ReasonCode =
-  // Success codes (0x00-0x7F)
-  | 0x00 // Success / Normal disconnection / Granted QoS 0
-  | 0x01 // Granted QoS 1
-  | 0x02 // Granted QoS 2
-  | 0x04 // Disconnect with will message
-  | 0x10 // No matching subscribers
-  | 0x11 // No subscription existed
-  | 0x18 // Continue authentication
-  | 0x19 // Re-authenticate
-  // Error codes (0x80+)
-  | 0x80 // Unspecified error
-  | 0x81 // Malformed packet
-  | 0x82 // Protocol error
-  | 0x83 // Implementation specific error
-  | 0x84 // Unsupported protocol version
-  | 0x85 // Client identifier not valid
-  | 0x86 // Bad user name or password
-  | 0x87 // Not authorized
-  | 0x88 // Server unavailable
-  | 0x89 // Server busy
-  | 0x8a // Banned
-  | 0x8b // Server shutting down
-  | 0x8c // Bad authentication method
-  | 0x8d // Keep alive timeout
-  | 0x8e // Session taken over
-  | 0x8f // Topic filter invalid
-  | 0x90 // Topic name invalid
-  | 0x91 // Packet identifier in use
-  | 0x92 // Packet identifier not found
-  | 0x93 // Receive maximum exceeded
-  | 0x94 // Topic alias invalid
-  | 0x95 // Packet too large
-  | 0x96 // Message rate too high
-  | 0x97 // Quota exceeded
-  | 0x98 // Administrative action
-  | 0x99 // Payload format invalid
-  | 0x9a // Retain not supported
-  | 0x9b // QoS not supported
-  | 0x9c // Use another server
-  | 0x9d // Server moved
-  | 0x9e // Shared subscriptions not supported
-  | 0x9f // Connection rate exceeded
-  | 0xa0 // Maximum connect time
-  | 0xa1 // Subscription identifiers not supported
-  | 0xa2 // Wildcard subscriptions not supported
 
 /**
  * Check if a reason code indicates success (0x00-0x7F).
