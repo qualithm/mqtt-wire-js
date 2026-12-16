@@ -195,10 +195,11 @@ memory than its wire bytes. Three options bound what the wire decodes from a sin
 All three are unbounded by default. A packet over one is refused before the decoder allocates past
 the limit, so it never reaches a hook. On a connected MQTT 5.0 session the wire sends DISCONNECT
 0x95 (Packet too large) for `maximumPropertyBytes`, a byte limit, and 0x97 (Quota exceeded) for the
-two count limits, whose packets fit the size limit but ask for more than the server allows. A
-CONNECT or an MQTT 3.1.1 session is closed without one. Either way `onError` gets a `ProtocolError`
-with code `PROPERTIES_TOO_LARGE` or `QUOTA_EXCEEDED`, then `onDisconnect` runs. `decodePacket` and
-`decodeProperties` take the same bounds as a `DecodeLimits` argument.
+two count limits, whose packets fit the size limit but ask for more than the server allows. A 5.0
+CONNECT gets a CONNACK with that code, and an MQTT 3.1.1 session is closed without one. Either way
+`onError` gets a `ProtocolError` with code `PROPERTIES_TOO_LARGE` or `QUOTA_EXCEEDED`, then
+`onDisconnect` runs. `decodePacket` and `decodeProperties` take the same bounds as a `DecodeLimits`
+argument.
 
 ```ts
 const wire = new MqttWire(hooks, {
@@ -288,6 +289,19 @@ const wire = new MqttWire({
 })
 ```
 
+### Refused CONNECTs
+
+The wire answers a CONNECT it can't accept before your `onConnect` runs, then closes:
+
+| CONNECT                                                | Answer                                                |
+| ------------------------------------------------------ | ----------------------------------------------------- |
+| A protocol level other than 4 or 5, such as MQTT 3.1's | An MQTT 3.1.1 CONNACK with return code 0x01           |
+| MQTT 5.0 that is malformed or breaks the protocol      | A 5.0 CONNACK with 0x81, 0x82, 0x95 or 0x97           |
+| MQTT 3.1.1 that is malformed                           | None: MQTT 3.1.1 has the server close without CONNACK |
+
+`onError` gets the `ProtocolError` in each case, with code `UNSUPPORTED_PROTOCOL_VERSION` and reason
+0x84 for a level the wire doesn't support.
+
 ### Error Handling
 
 MqttWire uses lifecycle hooks for error reporting. `receive()` does not reject on protocol errors or
@@ -341,7 +355,8 @@ const wire = new MqttWire({
     // A ProtocolError carries an MQTT reason code. Errors from decoding inbound
     // bytes also carry a stable code: an oversized frame has code
     // "PACKET_TOO_LARGE" and reason 0x95, a packet over a decode limit has
-    // "PROPERTIES_TOO_LARGE" (0x95) or "QUOTA_EXCEEDED" (0x97), and other
+    // "PROPERTIES_TOO_LARGE" (0x95) or "QUOTA_EXCEEDED" (0x97), bytes the
+    // protocol doesn't allow there have "PROTOCOL_ERROR" (0x82), and other
     // malformed input has 0x81.
     if (error instanceof ProtocolError) {
       console.error(`protocol error: ${error.message}`, {
