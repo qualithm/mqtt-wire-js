@@ -18,7 +18,7 @@ import {
   type ReasonCode
 } from "../types.js"
 import {
-  type DecodeLimits,
+  type DecodeOptions,
   decodeProperties,
   parseAuthProperties,
   parseConnackProperties,
@@ -30,7 +30,8 @@ import {
   parseSubscribeProperties,
   parseUnsubackProperties,
   parseUnsubscribeProperties,
-  parseWillProperties
+  parseWillProperties,
+  WILL_PROPERTIES
 } from "./properties.js"
 import type {
   AuthPacket,
@@ -109,12 +110,12 @@ function decodeWillMessage(
   protocolVersion: ProtocolVersion,
   qos: QoS,
   retain: boolean,
-  limits: DecodeLimits
+  options: DecodeOptions
 ): DecodeResult<WillMessage> {
   // Will properties (5.0 only)
   let willProperties: WillMessage["properties"]
   if (protocolVersion === "5.0") {
-    const willPropsResult = decodeProperties(reader, limits)
+    const willPropsResult = decodeProperties(reader, WILL_PROPERTIES, options)
     if (!willPropsResult.ok) {
       return willPropsResult
     }
@@ -153,7 +154,7 @@ function decodeWillMessage(
 function decodeConnect(
   reader: BinaryReader,
   _remainingLength: number,
-  limits: DecodeLimits
+  options: DecodeOptions
 ): DecodeResult<ConnectPacket> {
   // Protocol name
   const protocolName = reader.readMqttString()
@@ -214,7 +215,7 @@ function decodeConnect(
   // Properties (5.0 only)
   let properties: ConnectPacket["properties"]
   if (protocolVersion === "5.0") {
-    const propsResult = decodeProperties(reader, limits)
+    const propsResult = decodeProperties(reader, PacketType.CONNECT, options)
     if (!propsResult.ok) {
       return propsResult
     }
@@ -232,7 +233,7 @@ function decodeConnect(
   // Will message
   let will: WillMessage | undefined
   if (willFlag) {
-    const willResult = decodeWillMessage(reader, protocolVersion, willQoS, willRetain, limits)
+    const willResult = decodeWillMessage(reader, protocolVersion, willQoS, willRetain, options)
     if (!willResult.ok) {
       return willResult
     }
@@ -315,7 +316,7 @@ function decodeConnack(
   reader: BinaryReader,
   _remainingLength: number,
   version: ProtocolVersion,
-  limits: DecodeLimits
+  options: DecodeOptions
 ): DecodeResult<ConnackPacket> {
   // Connect acknowledge flags
   const ackFlags = reader.readUint8()
@@ -354,7 +355,7 @@ function decodeConnack(
   // Properties (5.0 only)
   let properties: ConnackPacket["properties"]
   if (version === "5.0" && reader.remaining > 0) {
-    const propsResult = decodeProperties(reader, limits)
+    const propsResult = decodeProperties(reader, PacketType.CONNACK, options)
     if (!propsResult.ok) {
       return propsResult
     }
@@ -391,7 +392,7 @@ function decodePublish(
   flags: number,
   remainingLength: number,
   version: ProtocolVersion,
-  limits: DecodeLimits
+  options: DecodeOptions
 ): DecodeResult<PublishPacket> {
   const startOffset = reader.offset
 
@@ -424,7 +425,7 @@ function decodePublish(
   // Properties (5.0 only)
   let properties: PublishPacket["properties"]
   if (version === "5.0") {
-    const propsResult = decodeProperties(reader, limits)
+    const propsResult = decodeProperties(reader, PacketType.PUBLISH, options)
     if (!propsResult.ok) {
       return propsResult
     }
@@ -476,7 +477,7 @@ function decodePuback(
   reader: BinaryReader,
   remainingLength: number,
   version: ProtocolVersion,
-  limits: DecodeLimits
+  options: DecodeOptions
 ): DecodeResult<PubackPacket> {
   const packetIdResult = reader.readUint16()
   if (!packetIdResult.ok) {
@@ -495,7 +496,7 @@ function decodePuback(
     reasonCode = reasonCodeResult.value as ReasonCode
 
     if (remainingLength > 3) {
-      const propsResult = decodeProperties(reader, limits)
+      const propsResult = decodeProperties(reader, PacketType.PUBACK, options)
       if (!propsResult.ok) {
         return propsResult
       }
@@ -522,7 +523,7 @@ function decodePubrec(
   reader: BinaryReader,
   remainingLength: number,
   version: ProtocolVersion,
-  limits: DecodeLimits
+  options: DecodeOptions
 ): DecodeResult<PubrecPacket> {
   const packetIdResult = reader.readUint16()
   if (!packetIdResult.ok) {
@@ -540,7 +541,7 @@ function decodePubrec(
     reasonCode = reasonCodeResult.value as ReasonCode
 
     if (remainingLength > 3) {
-      const propsResult = decodeProperties(reader, limits)
+      const propsResult = decodeProperties(reader, PacketType.PUBREC, options)
       if (!propsResult.ok) {
         return propsResult
       }
@@ -567,7 +568,7 @@ function decodePubrel(
   reader: BinaryReader,
   remainingLength: number,
   version: ProtocolVersion,
-  limits: DecodeLimits
+  options: DecodeOptions
 ): DecodeResult<PubrelPacket> {
   const packetIdResult = reader.readUint16()
   if (!packetIdResult.ok) {
@@ -585,7 +586,7 @@ function decodePubrel(
     reasonCode = reasonCodeResult.value as ReasonCode
 
     if (remainingLength > 3) {
-      const propsResult = decodeProperties(reader, limits)
+      const propsResult = decodeProperties(reader, PacketType.PUBREL, options)
       if (!propsResult.ok) {
         return propsResult
       }
@@ -612,7 +613,7 @@ function decodePubcomp(
   reader: BinaryReader,
   remainingLength: number,
   version: ProtocolVersion,
-  limits: DecodeLimits
+  options: DecodeOptions
 ): DecodeResult<PubcompPacket> {
   const packetIdResult = reader.readUint16()
   if (!packetIdResult.ok) {
@@ -630,7 +631,7 @@ function decodePubcomp(
     reasonCode = reasonCodeResult.value as ReasonCode
 
     if (remainingLength > 3) {
-      const propsResult = decodeProperties(reader, limits)
+      const propsResult = decodeProperties(reader, PacketType.PUBCOMP, options)
       if (!propsResult.ok) {
         return propsResult
       }
@@ -664,7 +665,7 @@ function decodeSubscribe(
   reader: BinaryReader,
   remainingLength: number,
   version: ProtocolVersion,
-  limits: DecodeLimits
+  options: DecodeOptions
 ): DecodeResult<SubscribePacket> {
   const startOffset = reader.offset
 
@@ -676,7 +677,7 @@ function decodeSubscribe(
   // Properties (5.0 only)
   let properties: SubscribePacket["properties"]
   if (version === "5.0") {
-    const propsResult = decodeProperties(reader, limits)
+    const propsResult = decodeProperties(reader, PacketType.SUBSCRIBE, options)
     if (!propsResult.ok) {
       return propsResult
     }
@@ -689,7 +690,7 @@ function decodeSubscribe(
   const subscriptions: Subscription[] = []
   const endOffset = startOffset + remainingLength
 
-  const { maximumSubscriptionsPerPacket } = limits
+  const { maximumSubscriptionsPerPacket } = options
   while (reader.offset < endOffset) {
     if (
       maximumSubscriptionsPerPacket !== undefined &&
@@ -765,7 +766,7 @@ function decodeSuback(
   reader: BinaryReader,
   remainingLength: number,
   version: ProtocolVersion,
-  limits: DecodeLimits
+  options: DecodeOptions
 ): DecodeResult<SubackPacket> {
   const startOffset = reader.offset
 
@@ -777,7 +778,7 @@ function decodeSuback(
   // Properties (5.0 only)
   let properties: SubackPacket["properties"]
   if (version === "5.0") {
-    const propsResult = decodeProperties(reader, limits)
+    const propsResult = decodeProperties(reader, PacketType.SUBACK, options)
     if (!propsResult.ok) {
       return propsResult
     }
@@ -821,7 +822,7 @@ function decodeUnsubscribe(
   reader: BinaryReader,
   remainingLength: number,
   version: ProtocolVersion,
-  limits: DecodeLimits
+  options: DecodeOptions
 ): DecodeResult<UnsubscribePacket> {
   const startOffset = reader.offset
 
@@ -833,7 +834,7 @@ function decodeUnsubscribe(
   // Properties (5.0 only)
   let properties: UnsubscribePacket["properties"]
   if (version === "5.0") {
-    const propsResult = decodeProperties(reader, limits)
+    const propsResult = decodeProperties(reader, PacketType.UNSUBSCRIBE, options)
     if (!propsResult.ok) {
       return propsResult
     }
@@ -846,7 +847,7 @@ function decodeUnsubscribe(
   const topicFilters: string[] = []
   const endOffset = startOffset + remainingLength
 
-  const { maximumSubscriptionsPerPacket } = limits
+  const { maximumSubscriptionsPerPacket } = options
   while (reader.offset < endOffset) {
     if (
       maximumSubscriptionsPerPacket !== undefined &&
@@ -898,7 +899,7 @@ function decodeUnsuback(
   reader: BinaryReader,
   remainingLength: number,
   version: ProtocolVersion,
-  limits: DecodeLimits
+  options: DecodeOptions
 ): DecodeResult<UnsubackPacket> {
   const startOffset = reader.offset
 
@@ -912,7 +913,7 @@ function decodeUnsuback(
   let reasonCodes: ReasonCode[] | undefined
 
   if (version === "5.0") {
-    const propsResult = decodeProperties(reader, limits)
+    const propsResult = decodeProperties(reader, PacketType.UNSUBACK, options)
     if (!propsResult.ok) {
       return propsResult
     }
@@ -975,7 +976,7 @@ function decodeDisconnect(
   reader: BinaryReader,
   remainingLength: number,
   version: ProtocolVersion,
-  limits: DecodeLimits
+  options: DecodeOptions
 ): DecodeResult<DisconnectPacket> {
   // 3.1.1: no variable header or payload
   if (version === "3.1.1" || remainingLength === 0) {
@@ -994,7 +995,7 @@ function decodeDisconnect(
     reasonCode = reasonCodeResult.value as ReasonCode
 
     if (remainingLength > 1) {
-      const propsResult = decodeProperties(reader, limits)
+      const propsResult = decodeProperties(reader, PacketType.DISCONNECT, options)
       if (!propsResult.ok) {
         return propsResult
       }
@@ -1025,7 +1026,7 @@ function decodeDisconnect(
 function decodeAuth(
   reader: BinaryReader,
   remainingLength: number,
-  limits: DecodeLimits
+  options: DecodeOptions
 ): DecodeResult<AuthPacket> {
   let reasonCode: ReasonCode = 0x00
   let properties: AuthPacket["properties"]
@@ -1038,7 +1039,7 @@ function decodeAuth(
     reasonCode = reasonCodeResult.value as ReasonCode
 
     if (remainingLength > 1) {
-      const propsResult = decodeProperties(reader, limits)
+      const propsResult = decodeProperties(reader, PacketType.AUTH, options)
       if (!propsResult.ok) {
         return propsResult
       }
@@ -1107,7 +1108,7 @@ type DecoderContext = {
   flags: number
   remainingLength: number
   version: ProtocolVersion
-  limits: DecodeLimits
+  options: DecodeOptions
 }
 
 /** Standard decoder function signature. */
@@ -1115,36 +1116,36 @@ type PacketDecoder = (ctx: DecoderContext) => DecodeResult<MqttPacket>
 
 /** Decoder lookup table. */
 const PACKET_DECODERS: Readonly<Partial<Record<number, PacketDecoder>>> = {
-  [PacketType.CONNECT]: (ctx) => decodeConnect(ctx.reader, ctx.remainingLength, ctx.limits),
+  [PacketType.CONNECT]: (ctx) => decodeConnect(ctx.reader, ctx.remainingLength, ctx.options),
   [PacketType.CONNACK]: (ctx) =>
-    decodeConnack(ctx.reader, ctx.remainingLength, ctx.version, ctx.limits),
+    decodeConnack(ctx.reader, ctx.remainingLength, ctx.version, ctx.options),
   [PacketType.PUBLISH]: (ctx) =>
-    decodePublish(ctx.reader, ctx.flags, ctx.remainingLength, ctx.version, ctx.limits),
+    decodePublish(ctx.reader, ctx.flags, ctx.remainingLength, ctx.version, ctx.options),
   [PacketType.PUBACK]: (ctx) =>
-    decodePuback(ctx.reader, ctx.remainingLength, ctx.version, ctx.limits),
+    decodePuback(ctx.reader, ctx.remainingLength, ctx.version, ctx.options),
   [PacketType.PUBREC]: (ctx) =>
-    decodePubrec(ctx.reader, ctx.remainingLength, ctx.version, ctx.limits),
+    decodePubrec(ctx.reader, ctx.remainingLength, ctx.version, ctx.options),
   [PacketType.PUBREL]: (ctx) =>
-    decodePubrel(ctx.reader, ctx.remainingLength, ctx.version, ctx.limits),
+    decodePubrel(ctx.reader, ctx.remainingLength, ctx.version, ctx.options),
   [PacketType.PUBCOMP]: (ctx) =>
-    decodePubcomp(ctx.reader, ctx.remainingLength, ctx.version, ctx.limits),
+    decodePubcomp(ctx.reader, ctx.remainingLength, ctx.version, ctx.options),
   [PacketType.SUBSCRIBE]: (ctx) =>
-    decodeSubscribe(ctx.reader, ctx.remainingLength, ctx.version, ctx.limits),
+    decodeSubscribe(ctx.reader, ctx.remainingLength, ctx.version, ctx.options),
   [PacketType.SUBACK]: (ctx) =>
-    decodeSuback(ctx.reader, ctx.remainingLength, ctx.version, ctx.limits),
+    decodeSuback(ctx.reader, ctx.remainingLength, ctx.version, ctx.options),
   [PacketType.UNSUBSCRIBE]: (ctx) =>
-    decodeUnsubscribe(ctx.reader, ctx.remainingLength, ctx.version, ctx.limits),
+    decodeUnsubscribe(ctx.reader, ctx.remainingLength, ctx.version, ctx.options),
   [PacketType.UNSUBACK]: (ctx) =>
-    decodeUnsuback(ctx.reader, ctx.remainingLength, ctx.version, ctx.limits),
+    decodeUnsuback(ctx.reader, ctx.remainingLength, ctx.version, ctx.options),
   [PacketType.PINGREQ]: () => decodePingreq(),
   [PacketType.PINGRESP]: () => decodePingresp(),
   [PacketType.DISCONNECT]: (ctx) =>
-    decodeDisconnect(ctx.reader, ctx.remainingLength, ctx.version, ctx.limits),
+    decodeDisconnect(ctx.reader, ctx.remainingLength, ctx.version, ctx.options),
   [PacketType.AUTH]: (ctx) => {
     if (ctx.version !== "5.0") {
       return err(decodeError("PROTOCOL_ERROR", "auth packet only valid for mqtt 5.0", "§3.15"))
     }
-    return decodeAuth(ctx.reader, ctx.remainingLength, ctx.limits)
+    return decodeAuth(ctx.reader, ctx.remainingLength, ctx.options)
   }
 }
 
@@ -1158,10 +1159,10 @@ const PACKET_DECODERS: Readonly<Partial<Record<number, PacketDecoder>>> = {
  * @param buffer - Buffer containing the packet
  * @param version - Protocol version (default: "5.0")
  * @param offset - Starting offset in buffer (default: 0)
- * @param limits - Per-packet bounds on user properties, property bytes and
- *   SUBSCRIBE/UNSUBSCRIBE entries (default: unbounded)
+ * @param options - Per-packet bounds on user properties, property bytes and
+ *   SUBSCRIBE/UNSUBSCRIBE entries (default: unbounded), and who sent the packet
  * @returns Decoded packet and bytes read, or a decode error;
- *   `PROPERTIES_TOO_LARGE` or `QUOTA_EXCEEDED` when the packet is over `limits`
+ *   `PROPERTIES_TOO_LARGE` or `QUOTA_EXCEEDED` when the packet is over those bounds
  *
  * @example
  * ```ts
@@ -1175,7 +1176,7 @@ export function decodePacket(
   buffer: Uint8Array,
   version: ProtocolVersion = "5.0",
   offset = 0,
-  limits: DecodeLimits = {}
+  options: DecodeOptions = {}
 ): DecodeResult<DecodedPacket> {
   const reader = new BinaryReader(buffer, offset)
   const startOffset = reader.offset
@@ -1238,7 +1239,7 @@ export function decodePacket(
     flags,
     remainingLength,
     version,
-    limits
+    options
   })
 
   if (!result.ok) {
