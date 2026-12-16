@@ -178,7 +178,10 @@ export type HookContext = {
 /**
  * Hook called when client sends CONNECT.
  *
- * Validates the connection request and returns CONNACK.
+ * Validates the connection request and returns CONNACK. If this client ID is
+ * already connected on another wire, call `takeover()` on that wire and await it
+ * first: the server must disconnect the existing client [MQTT-3.1.4-3], and a
+ * wire can't see any connection but its own.
  * Throw an error to reject the connection. A CONNACK the specification forbids,
  * such as one with a reason code CONNACK doesn't define, rejects it the same way.
  */
@@ -255,8 +258,8 @@ export type OnUnsubscribeHook = (
 /**
  * Hook called once when a session ends, however it ends: a client DISCONNECT
  * (`packet`), a refused CONNECT, a protocol error, a connect or keepalive
- * timeout, a hook that threw (`reason`), or a local `disconnect()` or
- * `reset()`. It runs after `onSend` has taken any DISCONNECT the server sends
+ * timeout, a hook that threw (`reason`), a `takeover()` (`reason` is a
+ * `SessionTakenOverError`), or a local `disconnect()` or `reset()`. It runs after `onSend` has taken any DISCONNECT the server sends
  * (after an error, after at most `closeTimeoutMs`), so it is the place to close
  * the transport. A session starts when `receive()` first gets bytes or the
  * connect timeout passes; `reset()` on a wire that has neither doesn't call it.
@@ -280,7 +283,9 @@ export type OnSendHook = (data: Uint8Array) => void | Promise<void>
 export type OnErrorHook = (error: Error) => void
 
 /**
- * All lifecycle hooks (server-side).
+ * All lifecycle hooks (server-side). Each wire sees one connection, so what
+ * spans connections is the server's: taking over an existing session with the
+ * same client ID (see `onConnect`), stored sessions, and publishing wills.
  */
 export type LifecycleHooks = {
   /** Called when client sends CONNECT; return CONNACK */
