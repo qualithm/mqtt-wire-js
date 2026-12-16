@@ -4,7 +4,7 @@
 
 import { describe, expect, it } from "vitest"
 
-import { EncodeError } from "../../../codec/errors.js"
+import { EncodeError, type EncodeErrorCode } from "../../../codec/errors.js"
 import { PacketType } from "../../../constants.js"
 import { decodePacket } from "../../../packets/decode.js"
 import { encodePacket } from "../../../packets/encode.js"
@@ -26,7 +26,11 @@ function loosePublish(qos: number, packetId?: number): PublishPacket {
   } as unknown as PublishPacket
 }
 
-function expectRefused(packet: MqttPacket, version: ProtocolVersion): void {
+function expectRefused(
+  packet: MqttPacket,
+  version: ProtocolVersion,
+  code: EncodeErrorCode = "INVALID_PACKET"
+): void {
   let thrown: unknown
   try {
     encodePacket(packet, version)
@@ -35,7 +39,7 @@ function expectRefused(packet: MqttPacket, version: ProtocolVersion): void {
   }
   expect(thrown).toBeInstanceOf(EncodeError)
   expect(thrown).toBeInstanceOf(RangeError)
-  expect((thrown as EncodeError).code).toBe("INVALID_PACKET")
+  expect((thrown as EncodeError).code).toBe(code)
 }
 
 describe("encodePacket refuses invalid packets", () => {
@@ -45,7 +49,7 @@ describe("encodePacket refuses invalid packets", () => {
     })
 
     it.each([1, 2])("a QoS %i PUBLISH with packet identifier 0 [MQTT-2.2.1-3]", (qos) => {
-      expectRefused(loosePublish(qos, 0), version)
+      expectRefused(loosePublish(qos, 0), version, "VALUE_OUT_OF_RANGE")
     })
 
     it("an empty SUBSCRIBE [MQTT-3.8.3-2]", () => {

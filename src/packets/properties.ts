@@ -7,11 +7,12 @@
  * @packageDocumentation
  */
 
+import { checkRange } from "../codec/errors.js"
 import type { BinaryReader } from "../codec/reader.js"
 import { utf8ByteLength } from "../codec/utf8.js"
 import { variableByteIntegerLength } from "../codec/varint.js"
 import type { BinaryWriter } from "../codec/writer.js"
-import { PropertyId } from "../constants.js"
+import { MAX_VARIABLE_BYTE_INTEGER, PROPERTY_ID_NAME, PropertyId } from "../constants.js"
 import { decodeError, type DecodeResult, err, ok } from "../types.js"
 import type {
   AuthProperties,
@@ -38,44 +39,57 @@ import type {
 type PropertyType = "byte" | "uint16" | "uint32" | "varint" | "string" | "binary" | "stringPair"
 
 /**
- * Property metadata: data type and whether it can appear multiple times.
+ * Property metadata: data type, whether it can appear multiple times, and the
+ * range of a number narrower than its type carries.
  */
 type PropertyMeta = {
   readonly type: PropertyType
   readonly multiple?: boolean
+  /** Least value the specification allows (default 0). */
+  readonly min?: number
+  /** Greatest value the specification allows (default: what the type carries). */
+  readonly max?: number
+}
+
+/** The greatest value each numeric property type carries. */
+const TYPE_MAX: Partial<Record<PropertyType, number>> = {
+  byte: 0xff,
+  uint16: 0xffff,
+  uint32: 0xffffffff,
+  varint: MAX_VARIABLE_BYTE_INTEGER
 }
 
 /**
  * Property type definitions per §2.2.2.2.
  */
 const PROPERTY_META: Partial<Record<number, PropertyMeta>> = {
-  [PropertyId.PAYLOAD_FORMAT_INDICATOR]: { type: "byte" },
+  [PropertyId.PAYLOAD_FORMAT_INDICATOR]: { type: "byte", max: 1 },
   [PropertyId.MESSAGE_EXPIRY_INTERVAL]: { type: "uint32" },
   [PropertyId.CONTENT_TYPE]: { type: "string" },
   [PropertyId.RESPONSE_TOPIC]: { type: "string" },
   [PropertyId.CORRELATION_DATA]: { type: "binary" },
-  [PropertyId.SUBSCRIPTION_IDENTIFIER]: { type: "varint", multiple: true },
+  [PropertyId.SUBSCRIPTION_IDENTIFIER]: { type: "varint", multiple: true, min: 1 },
   [PropertyId.SESSION_EXPIRY_INTERVAL]: { type: "uint32" },
   [PropertyId.ASSIGNED_CLIENT_IDENTIFIER]: { type: "string" },
   [PropertyId.SERVER_KEEP_ALIVE]: { type: "uint16" },
   [PropertyId.AUTHENTICATION_METHOD]: { type: "string" },
   [PropertyId.AUTHENTICATION_DATA]: { type: "binary" },
-  [PropertyId.REQUEST_PROBLEM_INFORMATION]: { type: "byte" },
+  [PropertyId.REQUEST_PROBLEM_INFORMATION]: { type: "byte", max: 1 },
   [PropertyId.WILL_DELAY_INTERVAL]: { type: "uint32" },
-  [PropertyId.REQUEST_RESPONSE_INFORMATION]: { type: "byte" },
+  [PropertyId.REQUEST_RESPONSE_INFORMATION]: { type: "byte", max: 1 },
   [PropertyId.RESPONSE_INFORMATION]: { type: "string" },
   [PropertyId.SERVER_REFERENCE]: { type: "string" },
   [PropertyId.REASON_STRING]: { type: "string" },
-  [PropertyId.RECEIVE_MAXIMUM]: { type: "uint16" },
+  [PropertyId.RECEIVE_MAXIMUM]: { type: "uint16", min: 1 },
   [PropertyId.TOPIC_ALIAS_MAXIMUM]: { type: "uint16" },
-  [PropertyId.TOPIC_ALIAS]: { type: "uint16" },
-  [PropertyId.MAXIMUM_QOS]: { type: "byte" },
-  [PropertyId.RETAIN_AVAILABLE]: { type: "byte" },
+  [PropertyId.TOPIC_ALIAS]: { type: "uint16", min: 1 },
+  [PropertyId.MAXIMUM_QOS]: { type: "byte", max: 1 },
+  [PropertyId.RETAIN_AVAILABLE]: { type: "byte", max: 1 },
   [PropertyId.USER_PROPERTY]: { type: "stringPair", multiple: true },
-  [PropertyId.MAXIMUM_PACKET_SIZE]: { type: "uint32" },
-  [PropertyId.WILDCARD_SUBSCRIPTION_AVAILABLE]: { type: "byte" },
-  [PropertyId.SUBSCRIPTION_IDENTIFIER_AVAILABLE]: { type: "byte" },
-  [PropertyId.SHARED_SUBSCRIPTION_AVAILABLE]: { type: "byte" }
+  [PropertyId.MAXIMUM_PACKET_SIZE]: { type: "uint32", min: 1 },
+  [PropertyId.WILDCARD_SUBSCRIPTION_AVAILABLE]: { type: "byte", max: 1 },
+  [PropertyId.SUBSCRIPTION_IDENTIFIER_AVAILABLE]: { type: "byte", max: 1 },
+  [PropertyId.SHARED_SUBSCRIPTION_AVAILABLE]: { type: "byte", max: 1 }
 }
 
 // -----------------------------------------------------------------------------
@@ -182,10 +196,27 @@ function writePropertyValue(
   }
 }
 
+/** Check every number against what its property may carry. */
+function checkPropertyRanges(properties: RawProperties): void {
+  for (const [id, value] of properties) {
+    const meta = PROPERTY_META[id]
+    const typeMax = meta && TYPE_MAX[meta.type]
+    if (typeMax === undefined) {
+      continue
+    }
+    for (const number of (Array.isArray(value) ? value : [value]) as number[]) {
+      checkRange(PROPERTY_ID_NAME[id as PropertyId], number, meta?.min ?? 0, meta?.max ?? typeMax)
+    }
+  }
+}
+
 /**
  * Encode properties to a writer.
+ *
+ * @throws {EncodeError} when a number isn't one its property may carry; nothing is written
  */
 export function encodeProperties(writer: BinaryWriter, properties: RawProperties): void {
+  checkPropertyRanges(properties)
   const size = calculatePropertiesSize(properties)
   writer.writeVariableByteInteger(size)
 
