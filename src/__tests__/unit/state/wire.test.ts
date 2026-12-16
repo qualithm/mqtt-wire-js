@@ -24,7 +24,8 @@ import {
   DEFAULT_WIRE_OPTIONS,
   type LifecycleHooks,
   type MqttWireOptions,
-  type OnPublishHook
+  type OnPublishHook,
+  type PublishOutcome
 } from "../../../state/types.js"
 import type { QoS, ReasonCode } from "../../../types.js"
 import {
@@ -5857,5 +5858,85 @@ describe("MqttWire queued input", () => {
     expect(bound({ maximumPacketSize: 32 * 1024 * 1024 })).toBe(32 * 1024 * 1024)
     expect(bound({ maximumQueuedBytes: 100 })).toBe(100)
     expect(() => bound({ maximumQueuedBytes: 0 })).toThrow(RangeError)
+  })
+})
+
+describe("MqttWire PublishOutcome.mqtt311", () => {
+  /** A connected wire that refuses every publish, and the bytes it sends after CONNACK. */
+  async function refusing(
+    version: "3.1.1" | "5.0",
+    mqtt311?: PublishOutcome["mqtt311"]
+  ): Promise<{ wire: MqttWire; onPublish: Mock; sent: () => number[][] }> {
+    const onPublish = vi.fn(() => ({ reasonCode: 0x90 as const, mqtt311 }))
+    const { wire, sentPackets } = createWire({ onPublish }, { pubackAfterDelivery: true })
+    await connectClient(wire, { protocolVersion: version })
+    sentPackets.length = 0
+    return { wire, onPublish, sent: () => sentPackets.map((bytes) => [...bytes]) }
+  }
+
+  function inbound(qos: 1 | 2, dup = false): PublishPacket {
+    return {
+      type: PacketType.PUBLISH,
+      topic: "t",
+      qos,
+      packetId: 1,
+      retain: false,
+      dup,
+      payload: new Uint8Array()
+    }
+  }
+
+  const ACKS = [
+    [1, [0x40, 0x02, 0x00, 0x01]],
+    [2, [0x50, 0x02, 0x00, 0x01]]
+  ] as const
+
+  it.each(ACKS)("closes at QoS %i by default, with no acknowledgement", async (qos) => {
+    for (const mqtt311 of [undefined, "close"] as const) {
+      const { wire, sent } = await refusing("3.1.1", mqtt311)
+      await receivePacket(wire, inbound(qos), "3.1.1")
+      expect(sent()).toEqual([])
+      expect(wire.connectionState).toBe("disconnected")
+    }
+  })
+
+  it.each(ACKS)('acknowledges at QoS %i for "ack" and keeps the session', async (qos, ack) => {
+    const { wire, sent } = await refusing("3.1.1", "ack")
+    await receivePacket(wire, inbound(qos), "3.1.1")
+    expect(sent()).toEqual([ack])
+    expect(wire.isConnected).toBe(true)
+  })
+
+  it("finishes the QoS 2 flow it acknowledged, delivering the message once", async () => {
+    const { wire, onPublish, sent } = await refusing("3.1.1", "ack")
+    await receivePacket(wire, inbound(2), "3.1.1")
+    await receivePacket(wire, inbound(2, true), "3.1.1")
+    await receivePacket(wire, { type: PacketType.PUBREL, packetId: 1 }, "3.1.1")
+    expect(onPublish).toHaveBeenCalledTimes(1)
+    expect(sent()).toEqual([
+      [0x50, 0x02, 0x00, 0x01],
+      [0x50, 0x02, 0x00, 0x01],
+      [0x70, 0x02, 0x00, 0x01]
+    ])
+  })
+
+  it.each(ACKS)('sends nothing at QoS %i for "withhold" and keeps the session', async (qos) => {
+    const { wire, onPublish, sent } = await refusing("3.1.1", "withhold")
+    await receivePacket(wire, inbound(qos), "3.1.1")
+    expect(sent()).toEqual([])
+    expect(wire.isConnected).toBe(true)
+
+    // Nothing is remembered, so a resend is delivered again
+    await receivePacket(wire, inbound(qos, true), "3.1.1")
+    expect(onPublish).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(ACKS)("is ignored at QoS %i on 5.0, which sends the reason code", async (qos, ack) => {
+    for (const mqtt311 of ["close", "ack", "withhold"] as const) {
+      const { wire, sent } = await refusing("5.0", mqtt311)
+      await receivePacket(wire, inbound(qos))
+      expect(sent()).toEqual([[ack[0], 0x03, 0x00, 0x01, 0x90]])
+      expect(wire.isConnected).toBe(true)
+    }
   })
 })
