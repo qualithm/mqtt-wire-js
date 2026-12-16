@@ -5076,3 +5076,168 @@ describe("MqttWire reason codes outside the packet's table", () => {
     expect(packetIds.isInUse(packetId ?? 0)).toBe(false)
   })
 })
+
+describe("MqttWire inbound topics", () => {
+  /** A connected wire that records what it sends and what its hooks get. */
+  async function connected(
+    version: "3.1.1" | "5.0",
+    hooks: Partial<LifecycleHooks> = {},
+    options: MqttWireOptions = {}
+  ): Promise<{ wire: MqttWire; sent: () => number[][]; onPublish: Mock; onError: Mock }> {
+    const onPublish = vi.fn()
+    const onError = vi.fn()
+    const { wire, sentPackets } = createWire({ onPublish, onError, ...hooks }, options)
+    await connectClient(wire, { protocolVersion: version })
+    sentPackets.length = 0
+    return { wire, sent: () => sentPackets.map((bytes) => [...bytes]), onPublish, onError }
+  }
+
+  function publishTo(topic: string, topicAlias?: number): PublishPacket {
+    return {
+      type: PacketType.PUBLISH,
+      topic,
+      qos: 0,
+      retain: false,
+      dup: false,
+      payload: new Uint8Array([1]),
+      properties: topicAlias === undefined ? undefined : { topicAlias }
+    }
+  }
+
+  function subscribeTo(...filters: string[]): SubscribePacket {
+    return {
+      type: PacketType.SUBSCRIBE,
+      packetId: 1,
+      subscriptions: filters.map((topicFilter) => ({ topicFilter, options: { qos: 1 } }))
+    }
+  }
+
+  describe("PUBLISH", () => {
+    it.each([
+      ["a/#", 0x90],
+      ["a/+/b", 0x90],
+      ["", 0x82]
+    ])("to %j ends a 5.0 session with DISCONNECT", async (topic, reasonCode) => {
+      const { wire, sent, onPublish, onError } = await connected("5.0")
+      await receivePacket(wire, publishTo(topic))
+
+      expect(onPublish).not.toHaveBeenCalled()
+      expect(onError).toHaveBeenCalledWith(expect.objectContaining({ reasonCode }))
+      expect(sent()).toEqual([[0xe0, 0x01, reasonCode]])
+    })
+
+    it.each(["a/#", "a/+/b", ""])("to %j closes a 3.1.1 session", async (topic) => {
+      const { wire, sent, onPublish } = await connected("3.1.1")
+      await receivePacket(wire, publishTo(topic), "3.1.1")
+
+      expect(onPublish).not.toHaveBeenCalled()
+      expect(wire.connectionState).toBe("disconnected")
+      expect(sent()).toEqual([])
+    })
+
+    it("never lets an alias stand for a wildcard topic", async () => {
+      const { wire, sent, onPublish } = await connected("5.0", {}, { topicAliasMaximum: 1 })
+      await receivePacket(wire, publishTo("a/#", 1))
+
+      expect(onPublish).not.toHaveBeenCalled()
+      expect(sent()).toEqual([[0xe0, 0x01, 0x90]])
+    })
+  })
+
+  describe("SUBSCRIBE", () => {
+    it("answers invalid filters with 0x8F with no hook", async () => {
+      const { wire, sent } = await connected("5.0")
+      await receivePacket(wire, subscribeTo("a/#/b", "ok/+", "$share//x", "$share/g/x"))
+      expect(sent()).toEqual([[0x90, 0x07, 0x00, 0x01, 0x00, 0x8f, 0x01, 0x8f, 0x01]])
+    })
+
+    it("keeps invalid filters from the hook and merges its codes in order", async () => {
+      const onSubscribe = vi.fn(
+        (packet: SubscribePacket): SubackPacket => ({
+          type: PacketType.SUBACK,
+          packetId: packet.packetId,
+          reasonCodes: [0x00, 0x87]
+        })
+      )
+      const { wire, sent } = await connected("5.0", { onSubscribe })
+      await receivePacket(wire, subscribeTo("a/#/b", "ok/+", "$share//x", "no"))
+
+      expect(onSubscribe.mock.calls[0][0].subscriptions.map((s) => s.topicFilter)).toEqual([
+        "ok/+",
+        "no"
+      ])
+      expect(sent()).toEqual([[0x90, 0x07, 0x00, 0x01, 0x00, 0x8f, 0x00, 0x8f, 0x87]])
+    })
+
+    it("skips the hook when every filter is invalid", async () => {
+      const onSubscribe = vi.fn()
+      const { wire, sent } = await connected("5.0", { onSubscribe })
+      await receivePacket(wire, subscribeTo("a/#/b", ""))
+
+      expect(onSubscribe).not.toHaveBeenCalled()
+      expect(sent()).toEqual([[0x90, 0x05, 0x00, 0x01, 0x00, 0x8f, 0x8f]])
+    })
+
+    it("treats a hook that answers too few filters as a hook error", async () => {
+      const { wire, sent, onError } = await connected("5.0", {
+        onSubscribe: ({ packetId }) => ({ type: PacketType.SUBACK, packetId, reasonCodes: [] })
+      })
+      await receivePacket(wire, subscribeTo("a/#/b", "ok"))
+
+      expect(onError).toHaveBeenCalledTimes(1)
+      expect(sent()).toEqual([[0xe0, 0x01, 0x80]])
+    })
+
+    it("closes a 3.1.1 session for an invalid filter", async () => {
+      const onSubscribe = vi.fn()
+      const { wire, sent } = await connected("3.1.1", { onSubscribe })
+      await receivePacket(wire, subscribeTo("ok/+", "a/#/b"), "3.1.1")
+
+      expect(onSubscribe).not.toHaveBeenCalled()
+      expect(wire.connectionState).toBe("disconnected")
+      expect(sent()).toEqual([])
+    })
+
+    it("reads $share as a plain topic level on 3.1.1", async () => {
+      const { wire, sent } = await connected("3.1.1")
+      await receivePacket(wire, subscribeTo("$share//x"), "3.1.1")
+      expect(sent()).toEqual([[0x90, 0x03, 0x00, 0x01, 0x01]])
+    })
+  })
+
+  describe("UNSUBSCRIBE", () => {
+    const packet: UnsubscribePacket = {
+      type: PacketType.UNSUBSCRIBE,
+      packetId: 1,
+      topicFilters: ["a/#/b", "ok/+"]
+    }
+
+    it("answers invalid filters with 0x8F with no hook", async () => {
+      const { wire, sent } = await connected("5.0")
+      await receivePacket(wire, packet)
+      expect(sent()).toEqual([[0xb0, 0x05, 0x00, 0x01, 0x00, 0x8f, 0x00]])
+    })
+
+    it("keeps invalid filters from the hook and merges its codes in order", async () => {
+      const onUnsubscribe = vi.fn(
+        ({ packetId }: UnsubscribePacket): UnsubackPacket => ({
+          type: PacketType.UNSUBACK,
+          packetId,
+          reasonCodes: [0x11]
+        })
+      )
+      const { wire, sent } = await connected("5.0", { onUnsubscribe })
+      await receivePacket(wire, packet)
+
+      expect(onUnsubscribe.mock.calls[0][0].topicFilters).toEqual(["ok/+"])
+      expect(sent()).toEqual([[0xb0, 0x05, 0x00, 0x01, 0x00, 0x8f, 0x11]])
+    })
+
+    it("closes a 3.1.1 session for an invalid filter", async () => {
+      const { wire, sent } = await connected("3.1.1")
+      await receivePacket(wire, packet, "3.1.1")
+      expect(wire.connectionState).toBe("disconnected")
+      expect(sent()).toEqual([])
+    })
+  })
+})

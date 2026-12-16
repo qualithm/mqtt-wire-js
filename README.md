@@ -165,6 +165,21 @@ Close the transport in `onDisconnect` so the client reconnects and resends.
 const wire = new MqttWire(hooks, { pubackAfterDelivery: true })
 ```
 
+### Inbound topics
+
+The wire checks every topic a client sends before your hooks see it, so `onPublish` never gets an
+empty topic or one with a wildcard, and `onSubscribe` and `onUnsubscribe` never get a malformed
+filter.
+
+| From the client                                  | MQTT 5.0                                  | MQTT 3.1.1        |
+| ------------------------------------------------ | ----------------------------------------- | ----------------- |
+| PUBLISH to a topic with `+` or `#`               | DISCONNECT 0x90                           | Connection closes |
+| PUBLISH with an empty topic                      | DISCONNECT 0x82, unless an alias is given | Connection closes |
+| SUBSCRIBE or UNSUBSCRIBE with a malformed filter | 0x8F for that filter; the others go ahead | Connection closes |
+
+On MQTT 5.0 the packet your hook gets leaves the malformed filters out. Answer the ones in it, and
+the wire puts 0x8F in the others' places.
+
 ### Limit inbound publishes
 
 `receiveMaximum` caps the QoS 1 and QoS 2 publishes a client may leave unacknowledged: QoS 1
