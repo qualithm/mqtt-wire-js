@@ -12,8 +12,14 @@ import type { BinaryReader } from "../codec/reader.js"
 import { utf8ByteLength } from "../codec/utf8.js"
 import { variableByteIntegerLength } from "../codec/varint.js"
 import type { BinaryWriter } from "../codec/writer.js"
-import { MAX_VARIABLE_BYTE_INTEGER, PROPERTY_ID_NAME, PropertyId } from "../constants.js"
-import { decodeError, type DecodeResult, err, ok } from "../types.js"
+import {
+  MAX_VARIABLE_BYTE_INTEGER,
+  PACKET_TYPE_NAME,
+  PacketType,
+  PROPERTY_ID_NAME,
+  PropertyId
+} from "../constants.js"
+import { decodeError, type DecodeFailure, type DecodeResult, err, ok } from "../types.js"
 import type {
   AuthProperties,
   ConnackProperties,
@@ -38,17 +44,32 @@ import type {
  */
 type PropertyType = "byte" | "uint16" | "uint32" | "varint" | "string" | "binary" | "stringPair"
 
+/** The owner of a CONNECT's will property block, next to the packet types. */
+export const WILL_PROPERTIES = 0
+
+/** What carries a property block: a packet type, or a CONNECT's will message. */
+export type PropertyOwner = PacketType | typeof WILL_PROPERTIES
+
+/** A bit per owner a property may appear in. */
+function inOwners(...owners: PropertyOwner[]): number {
+  return owners.reduce<number>((mask, owner) => mask | (1 << owner), 0)
+}
+
 /**
- * Property metadata: data type, whether it can appear multiple times, and the
- * range of a number narrower than its type carries.
+ * Property metadata: where it may appear, its data type, whether it can appear
+ * multiple times, and the range of a number narrower than its type carries.
  */
 type PropertyMeta = {
   readonly type: PropertyType
+  /** The packets that may carry it, as `inOwners` bits. */
+  readonly owners: number
   readonly multiple?: boolean
   /** Least value the specification allows (default 0). */
   readonly min?: number
   /** Greatest value the specification allows (default: what the type carries). */
   readonly max?: number
+  /** Where the specification sets `min` or `max`. */
+  readonly rangeRef?: string
 }
 
 /** The greatest value each numeric property type carries. */
@@ -59,38 +80,117 @@ const TYPE_MAX: Partial<Record<PropertyType, number>> = {
   varint: MAX_VARIABLE_BYTE_INTEGER
 }
 
+const CONNECT = inOwners(PacketType.CONNECT)
+const CONNACK = inOwners(PacketType.CONNACK)
+const HANDSHAKE = CONNECT | CONNACK
+const AUTHENTICATION = HANDSHAKE | inOwners(PacketType.AUTH)
+const MESSAGE = inOwners(PacketType.PUBLISH, WILL_PROPERTIES)
+/** The packets that carry a Reason String. */
+const ANSWERS = inOwners(
+  PacketType.CONNACK,
+  PacketType.PUBACK,
+  PacketType.PUBREC,
+  PacketType.PUBREL,
+  PacketType.PUBCOMP,
+  PacketType.SUBACK,
+  PacketType.UNSUBACK,
+  PacketType.DISCONNECT,
+  PacketType.AUTH
+)
+const ANY = ANSWERS | CONNECT | MESSAGE | inOwners(PacketType.SUBSCRIBE, PacketType.UNSUBSCRIBE)
+
 /**
- * Property type definitions per §2.2.2.2.
+ * Property definitions per the table in §2.2.2.2.
  */
-const PROPERTY_META: Partial<Record<number, PropertyMeta>> = {
-  [PropertyId.PAYLOAD_FORMAT_INDICATOR]: { type: "byte", max: 1 },
-  [PropertyId.MESSAGE_EXPIRY_INTERVAL]: { type: "uint32" },
-  [PropertyId.CONTENT_TYPE]: { type: "string" },
-  [PropertyId.RESPONSE_TOPIC]: { type: "string" },
-  [PropertyId.CORRELATION_DATA]: { type: "binary" },
-  [PropertyId.SUBSCRIPTION_IDENTIFIER]: { type: "varint", multiple: true, min: 1 },
-  [PropertyId.SESSION_EXPIRY_INTERVAL]: { type: "uint32" },
-  [PropertyId.ASSIGNED_CLIENT_IDENTIFIER]: { type: "string" },
-  [PropertyId.SERVER_KEEP_ALIVE]: { type: "uint16" },
-  [PropertyId.AUTHENTICATION_METHOD]: { type: "string" },
-  [PropertyId.AUTHENTICATION_DATA]: { type: "binary" },
-  [PropertyId.REQUEST_PROBLEM_INFORMATION]: { type: "byte", max: 1 },
-  [PropertyId.WILL_DELAY_INTERVAL]: { type: "uint32" },
-  [PropertyId.REQUEST_RESPONSE_INFORMATION]: { type: "byte", max: 1 },
-  [PropertyId.RESPONSE_INFORMATION]: { type: "string" },
-  [PropertyId.SERVER_REFERENCE]: { type: "string" },
-  [PropertyId.REASON_STRING]: { type: "string" },
-  [PropertyId.RECEIVE_MAXIMUM]: { type: "uint16", min: 1 },
-  [PropertyId.TOPIC_ALIAS_MAXIMUM]: { type: "uint16" },
-  [PropertyId.TOPIC_ALIAS]: { type: "uint16", min: 1 },
-  [PropertyId.MAXIMUM_QOS]: { type: "byte", max: 1 },
-  [PropertyId.RETAIN_AVAILABLE]: { type: "byte", max: 1 },
-  [PropertyId.USER_PROPERTY]: { type: "stringPair", multiple: true },
-  [PropertyId.MAXIMUM_PACKET_SIZE]: { type: "uint32", min: 1 },
-  [PropertyId.WILDCARD_SUBSCRIPTION_AVAILABLE]: { type: "byte", max: 1 },
-  [PropertyId.SUBSCRIPTION_IDENTIFIER_AVAILABLE]: { type: "byte", max: 1 },
-  [PropertyId.SHARED_SUBSCRIPTION_AVAILABLE]: { type: "byte", max: 1 }
-}
+const PROPERTIES = {
+  [PropertyId.PAYLOAD_FORMAT_INDICATOR]: {
+    type: "byte",
+    owners: MESSAGE,
+    max: 1,
+    rangeRef: "§3.3.2.3.2"
+  },
+  [PropertyId.MESSAGE_EXPIRY_INTERVAL]: { type: "uint32", owners: MESSAGE },
+  [PropertyId.CONTENT_TYPE]: { type: "string", owners: MESSAGE },
+  [PropertyId.RESPONSE_TOPIC]: { type: "string", owners: MESSAGE },
+  [PropertyId.CORRELATION_DATA]: { type: "binary", owners: MESSAGE },
+  [PropertyId.SUBSCRIPTION_IDENTIFIER]: {
+    type: "varint",
+    owners: inOwners(PacketType.PUBLISH, PacketType.SUBSCRIBE),
+    multiple: true,
+    min: 1,
+    rangeRef: "§3.8.2.1.2"
+  },
+  [PropertyId.SESSION_EXPIRY_INTERVAL]: {
+    type: "uint32",
+    owners: inOwners(PacketType.CONNECT, PacketType.CONNACK, PacketType.DISCONNECT)
+  },
+  [PropertyId.ASSIGNED_CLIENT_IDENTIFIER]: { type: "string", owners: CONNACK },
+  [PropertyId.SERVER_KEEP_ALIVE]: { type: "uint16", owners: CONNACK },
+  [PropertyId.AUTHENTICATION_METHOD]: { type: "string", owners: AUTHENTICATION },
+  [PropertyId.AUTHENTICATION_DATA]: { type: "binary", owners: AUTHENTICATION },
+  [PropertyId.REQUEST_PROBLEM_INFORMATION]: {
+    type: "byte",
+    owners: CONNECT,
+    max: 1,
+    rangeRef: "§3.1.2.11.7"
+  },
+  [PropertyId.WILL_DELAY_INTERVAL]: { type: "uint32", owners: inOwners(WILL_PROPERTIES) },
+  [PropertyId.REQUEST_RESPONSE_INFORMATION]: {
+    type: "byte",
+    owners: CONNECT,
+    max: 1,
+    rangeRef: "§3.1.2.11.6"
+  },
+  [PropertyId.RESPONSE_INFORMATION]: { type: "string", owners: CONNACK },
+  [PropertyId.SERVER_REFERENCE]: {
+    type: "string",
+    owners: inOwners(PacketType.CONNACK, PacketType.DISCONNECT)
+  },
+  [PropertyId.REASON_STRING]: { type: "string", owners: ANSWERS },
+  [PropertyId.RECEIVE_MAXIMUM]: {
+    type: "uint16",
+    owners: HANDSHAKE,
+    min: 1,
+    rangeRef: "§3.1.2.11.3"
+  },
+  [PropertyId.TOPIC_ALIAS_MAXIMUM]: { type: "uint16", owners: HANDSHAKE },
+  [PropertyId.TOPIC_ALIAS]: {
+    type: "uint16",
+    owners: inOwners(PacketType.PUBLISH),
+    min: 1,
+    rangeRef: "§3.3.2.3.4"
+  },
+  [PropertyId.MAXIMUM_QOS]: { type: "byte", owners: CONNACK, max: 1, rangeRef: "§3.2.2.3.4" },
+  [PropertyId.RETAIN_AVAILABLE]: { type: "byte", owners: CONNACK, max: 1, rangeRef: "§3.2.2.3.5" },
+  [PropertyId.USER_PROPERTY]: { type: "stringPair", owners: ANY, multiple: true },
+  [PropertyId.MAXIMUM_PACKET_SIZE]: {
+    type: "uint32",
+    owners: HANDSHAKE,
+    min: 1,
+    rangeRef: "§3.1.2.11.4"
+  },
+  [PropertyId.WILDCARD_SUBSCRIPTION_AVAILABLE]: {
+    type: "byte",
+    owners: CONNACK,
+    max: 1,
+    rangeRef: "§3.2.2.3.11"
+  },
+  [PropertyId.SUBSCRIPTION_IDENTIFIER_AVAILABLE]: {
+    type: "byte",
+    owners: CONNACK,
+    max: 1,
+    rangeRef: "§3.2.2.3.12"
+  },
+  [PropertyId.SHARED_SUBSCRIPTION_AVAILABLE]: {
+    type: "byte",
+    owners: CONNACK,
+    max: 1,
+    rangeRef: "§3.2.2.3.13"
+  }
+} as const satisfies Record<PropertyId, PropertyMeta>
+
+/** `PROPERTIES` by an identifier read off the wire, which may be unknown. */
+const PROPERTY_META: Partial<Record<number, PropertyMeta>> = PROPERTIES
 
 // -----------------------------------------------------------------------------
 // Raw Property Map
@@ -308,16 +408,77 @@ export type DecodeLimits = {
 }
 
 /**
+ * Options for `decodePacket`: its bounds, and who sent the packet.
+ */
+export type DecodeOptions = DecodeLimits & {
+  /**
+   * Which side sent the packet. A rule that binds only one side is checked
+   * only when this names it: a client's PUBLISH must not carry a Subscription
+   * Identifier [MQTT-3.3.4-6]. `MqttWire` always decodes as from the client.
+   */
+  readonly sender?: "client" | "server"
+}
+
+/** The error for a property `owner` must not carry. */
+function checkPlacement(
+  id: number,
+  meta: PropertyMeta,
+  owner: PropertyOwner,
+  sender: DecodeOptions["sender"],
+  offset: number
+): DecodeFailure | undefined {
+  const name = PROPERTY_ID_NAME[id as PropertyId]
+  if ((meta.owners & (1 << owner)) === 0) {
+    const place = owner === WILL_PROPERTIES ? "will properties" : PACKET_TYPE_NAME[owner]
+    return err(
+      decodeError("MALFORMED_PACKET", `${name} is not allowed in ${place}`, "§2.2.2.2", offset)
+    )
+  }
+  if (
+    id === PropertyId.SUBSCRIPTION_IDENTIFIER &&
+    owner === PacketType.PUBLISH &&
+    sender === "client"
+  ) {
+    return err(
+      decodeError("PROTOCOL_ERROR", `${name} is not allowed from a client`, "§3.3.4", offset)
+    )
+  }
+  return undefined
+}
+
+/** The error for a number outside what its property may carry. */
+function checkValue(
+  id: number,
+  meta: PropertyMeta,
+  value: RawPropertyValue,
+  offset: number
+): DecodeFailure | undefined {
+  const { min = 0, max = Number.POSITIVE_INFINITY } = meta
+  if (typeof value !== "number" || (value >= min && value <= max)) {
+    return undefined
+  }
+  const name = PROPERTY_ID_NAME[id as PropertyId]
+  return err(
+    decodeError("PROTOCOL_ERROR", `${name} must not be ${String(value)}`, meta.rangeRef, offset)
+  )
+}
+
+/**
  * Decode properties from a reader.
  *
  * @param reader - Reader positioned at the property length
- * @param limits - Bounds on the block's size and user property count
- * @returns The properties by id, or a decode error; `PROPERTIES_TOO_LARGE`
- *   or `QUOTA_EXCEEDED` when the block is over `limits`
+ * @param owner - The packet type the block is in, or `WILL_PROPERTIES`
+ * @param options - Bounds on the block's size and user property count, and
+ *   who sent the packet
+ * @returns The properties by id, or a decode error: `MALFORMED_PACKET` for a
+ *   property `owner` doesn't carry, `PROTOCOL_ERROR` for a repeated property or
+ *   a value the specification forbids, and `PROPERTIES_TOO_LARGE` or
+ *   `QUOTA_EXCEEDED` when the block is over its bounds
  */
 export function decodeProperties(
   reader: BinaryReader,
-  limits: DecodeLimits = {}
+  owner: PropertyOwner,
+  options: DecodeOptions = {}
 ): DecodeResult<RawProperties> {
   const lengthResult = reader.readVariableByteInteger()
   if (!lengthResult.ok) {
@@ -325,7 +486,7 @@ export function decodeProperties(
   }
 
   const length = lengthResult.value
-  const { maximumPropertyBytes, maximumUserProperties } = limits
+  const { maximumPropertyBytes, maximumUserProperties, sender } = options
   if (maximumPropertyBytes !== undefined && length > maximumPropertyBytes) {
     return err(
       decodeError(
@@ -371,6 +532,11 @@ export function decodeProperties(
       )
     }
 
+    const misplaced = checkPlacement(id, meta, owner, sender, section.offset)
+    if (misplaced) {
+      return misplaced
+    }
+
     if (id === PropertyId.USER_PROPERTY && maximumUserProperties !== undefined) {
       if (userProperties >= maximumUserProperties) {
         return err(
@@ -389,9 +555,28 @@ export function decodeProperties(
     if (!valueResult.ok) {
       return valueResult
     }
+    const forbidden = checkValue(id, meta, valueResult.value, section.offset)
+    if (forbidden) {
+      return forbidden
+    }
 
     if (meta.multiple === true) {
       const existing = properties.get(id)
+      if (
+        existing !== undefined &&
+        id !== PropertyId.USER_PROPERTY &&
+        owner !== PacketType.PUBLISH
+      ) {
+        // Only a PUBLISH repeats the Subscription Identifier.
+        return err(
+          decodeError(
+            "PROTOCOL_ERROR",
+            `duplicate property id: ${String(id)}`,
+            "§3.8.2.1.2",
+            section.offset
+          )
+        )
+      }
       if (existing !== undefined) {
         if (Array.isArray(existing)) {
           ;(existing as RawPropertyValue[]).push(valueResult.value)
@@ -717,57 +902,82 @@ export function buildAuthProperties(props: AuthProperties): RawProperties {
 // Property Parsers
 // -----------------------------------------------------------------------------
 
+type Mutable<T> = { -readonly [K in keyof T]: T[K] }
+
+/** The value each property type decodes to. */
+type TypeValue = {
+  byte: number
+  uint16: number
+  uint32: number
+  varint: number
+  string: string
+  binary: Uint8Array
+  stringPair: UserProperty
+}
+
+/** The value property `Id` decodes to. */
+type ValueOf<Id extends PropertyId> = TypeValue[(typeof PROPERTIES)[Id]["type"]]
+
+/** The properties that decode to a list. */
+type ListId = typeof PropertyId.USER_PROPERTY | typeof PropertyId.SUBSCRIPTION_IDENTIFIER
+
+/** The properties whose value is checked to be 0 or 1. */
+type BitId = {
+  [Id in PropertyId]: (typeof PROPERTIES)[Id] extends { readonly max: 1 } ? Id : never
+}[PropertyId]
+
+// decodeProperties stores each value under its id as PROPERTIES types it, so
+// these reads are the only casts the parsers need.
+
+function readValue<Id extends Exclude<PropertyId, ListId>>(
+  raw: RawProperties,
+  id: Id
+): ValueOf<Id> | undefined {
+  return raw.get(id) as ValueOf<Id> | undefined
+}
+
+function readList<Id extends ListId>(raw: RawProperties, id: Id): ValueOf<Id>[] | undefined {
+  return raw.get(id) as ValueOf<Id>[] | undefined
+}
+
+function readBit(raw: RawProperties, id: BitId): 0 | 1 | undefined {
+  return raw.get(id) as 0 | 1 | undefined
+}
+
+function readBoolean(raw: RawProperties, id: BitId): boolean | undefined {
+  const bit = readBit(raw, id)
+  return bit === undefined ? undefined : bit === 1
+}
+
+/** Set `key` unless `value` is undefined, so an absent property leaves no key. */
+function setDefined<T, K extends keyof T>(props: T, key: K, value: T[K] | undefined): void {
+  if (value !== undefined) {
+    props[key] = value
+  }
+}
+
 /**
  * Parse RawProperties to ConnectProperties.
  */
 export function parseConnectProperties(raw: RawProperties): ConnectProperties {
-  const props: Record<string, unknown> = {}
-
-  const sessionExpiry = raw.get(PropertyId.SESSION_EXPIRY_INTERVAL)
-  if (sessionExpiry !== undefined) {
-    props.sessionExpiryInterval = sessionExpiry
-  }
-
-  const receiveMax = raw.get(PropertyId.RECEIVE_MAXIMUM)
-  if (receiveMax !== undefined) {
-    props.receiveMaximum = receiveMax
-  }
-
-  const maxPacketSize = raw.get(PropertyId.MAXIMUM_PACKET_SIZE)
-  if (maxPacketSize !== undefined) {
-    props.maximumPacketSize = maxPacketSize
-  }
-
-  const topicAliasMax = raw.get(PropertyId.TOPIC_ALIAS_MAXIMUM)
-  if (topicAliasMax !== undefined) {
-    props.topicAliasMaximum = topicAliasMax
-  }
-
-  const reqRespInfo = raw.get(PropertyId.REQUEST_RESPONSE_INFORMATION)
-  if (reqRespInfo !== undefined) {
-    props.requestResponseInformation = reqRespInfo === 1
-  }
-
-  const reqProbInfo = raw.get(PropertyId.REQUEST_PROBLEM_INFORMATION)
-  if (reqProbInfo !== undefined) {
-    props.requestProblemInformation = reqProbInfo === 1
-  }
-
-  const authMethod = raw.get(PropertyId.AUTHENTICATION_METHOD)
-  if (authMethod !== undefined) {
-    props.authenticationMethod = authMethod
-  }
-
-  const authData = raw.get(PropertyId.AUTHENTICATION_DATA)
-  if (authData !== undefined) {
-    props.authenticationData = authData
-  }
-
-  const userProps = raw.get(PropertyId.USER_PROPERTY)
-  if (userProps !== undefined) {
-    props.userProperties = userProps
-  }
-
+  const props: Mutable<ConnectProperties> = {}
+  setDefined(props, "sessionExpiryInterval", readValue(raw, PropertyId.SESSION_EXPIRY_INTERVAL))
+  setDefined(props, "receiveMaximum", readValue(raw, PropertyId.RECEIVE_MAXIMUM))
+  setDefined(props, "maximumPacketSize", readValue(raw, PropertyId.MAXIMUM_PACKET_SIZE))
+  setDefined(props, "topicAliasMaximum", readValue(raw, PropertyId.TOPIC_ALIAS_MAXIMUM))
+  setDefined(
+    props,
+    "requestResponseInformation",
+    readBoolean(raw, PropertyId.REQUEST_RESPONSE_INFORMATION)
+  )
+  setDefined(
+    props,
+    "requestProblemInformation",
+    readBoolean(raw, PropertyId.REQUEST_PROBLEM_INFORMATION)
+  )
+  setDefined(props, "authenticationMethod", readValue(raw, PropertyId.AUTHENTICATION_METHOD))
+  setDefined(props, "authenticationData", readValue(raw, PropertyId.AUTHENTICATION_DATA))
+  setDefined(props, "userProperties", readList(raw, PropertyId.USER_PROPERTY))
   return props
 }
 
@@ -775,43 +985,14 @@ export function parseConnectProperties(raw: RawProperties): ConnectProperties {
  * Parse RawProperties to WillProperties.
  */
 export function parseWillProperties(raw: RawProperties): WillProperties {
-  const props: Record<string, unknown> = {}
-
-  const willDelay = raw.get(PropertyId.WILL_DELAY_INTERVAL)
-  if (willDelay !== undefined) {
-    props.willDelayInterval = willDelay
-  }
-
-  const payloadFormat = raw.get(PropertyId.PAYLOAD_FORMAT_INDICATOR)
-  if (payloadFormat !== undefined) {
-    props.payloadFormatIndicator = payloadFormat
-  }
-
-  const msgExpiry = raw.get(PropertyId.MESSAGE_EXPIRY_INTERVAL)
-  if (msgExpiry !== undefined) {
-    props.messageExpiryInterval = msgExpiry
-  }
-
-  const contentType = raw.get(PropertyId.CONTENT_TYPE)
-  if (contentType !== undefined) {
-    props.contentType = contentType
-  }
-
-  const respTopic = raw.get(PropertyId.RESPONSE_TOPIC)
-  if (respTopic !== undefined) {
-    props.responseTopic = respTopic
-  }
-
-  const corrData = raw.get(PropertyId.CORRELATION_DATA)
-  if (corrData !== undefined) {
-    props.correlationData = corrData
-  }
-
-  const userProps = raw.get(PropertyId.USER_PROPERTY)
-  if (userProps !== undefined) {
-    props.userProperties = userProps
-  }
-
+  const props: Mutable<WillProperties> = {}
+  setDefined(props, "willDelayInterval", readValue(raw, PropertyId.WILL_DELAY_INTERVAL))
+  setDefined(props, "payloadFormatIndicator", readBit(raw, PropertyId.PAYLOAD_FORMAT_INDICATOR))
+  setDefined(props, "messageExpiryInterval", readValue(raw, PropertyId.MESSAGE_EXPIRY_INTERVAL))
+  setDefined(props, "contentType", readValue(raw, PropertyId.CONTENT_TYPE))
+  setDefined(props, "responseTopic", readValue(raw, PropertyId.RESPONSE_TOPIC))
+  setDefined(props, "correlationData", readValue(raw, PropertyId.CORRELATION_DATA))
+  setDefined(props, "userProperties", readList(raw, PropertyId.USER_PROPERTY))
   return props
 }
 
@@ -819,93 +1000,40 @@ export function parseWillProperties(raw: RawProperties): WillProperties {
  * Parse RawProperties to ConnackProperties.
  */
 export function parseConnackProperties(raw: RawProperties): ConnackProperties {
-  const props: Record<string, unknown> = {}
-
-  const sessionExpiry = raw.get(PropertyId.SESSION_EXPIRY_INTERVAL)
-  if (sessionExpiry !== undefined) {
-    props.sessionExpiryInterval = sessionExpiry
-  }
-
-  const receiveMax = raw.get(PropertyId.RECEIVE_MAXIMUM)
-  if (receiveMax !== undefined) {
-    props.receiveMaximum = receiveMax
-  }
-
-  const maxQoS = raw.get(PropertyId.MAXIMUM_QOS)
-  if (maxQoS !== undefined) {
-    props.maximumQoS = maxQoS
-  }
-
-  const retainAvail = raw.get(PropertyId.RETAIN_AVAILABLE)
-  if (retainAvail !== undefined) {
-    props.retainAvailable = retainAvail === 1
-  }
-
-  const maxPacketSize = raw.get(PropertyId.MAXIMUM_PACKET_SIZE)
-  if (maxPacketSize !== undefined) {
-    props.maximumPacketSize = maxPacketSize
-  }
-
-  const assignedClientId = raw.get(PropertyId.ASSIGNED_CLIENT_IDENTIFIER)
-  if (assignedClientId !== undefined) {
-    props.assignedClientIdentifier = assignedClientId
-  }
-
-  const topicAliasMax = raw.get(PropertyId.TOPIC_ALIAS_MAXIMUM)
-  if (topicAliasMax !== undefined) {
-    props.topicAliasMaximum = topicAliasMax
-  }
-
-  const reasonStr = raw.get(PropertyId.REASON_STRING)
-  if (reasonStr !== undefined) {
-    props.reasonString = reasonStr
-  }
-
-  const wildcardSub = raw.get(PropertyId.WILDCARD_SUBSCRIPTION_AVAILABLE)
-  if (wildcardSub !== undefined) {
-    props.wildcardSubscriptionAvailable = wildcardSub === 1
-  }
-
-  const subIdAvail = raw.get(PropertyId.SUBSCRIPTION_IDENTIFIER_AVAILABLE)
-  if (subIdAvail !== undefined) {
-    props.subscriptionIdentifiersAvailable = subIdAvail === 1
-  }
-
-  const sharedSub = raw.get(PropertyId.SHARED_SUBSCRIPTION_AVAILABLE)
-  if (sharedSub !== undefined) {
-    props.sharedSubscriptionAvailable = sharedSub === 1
-  }
-
-  const serverKeepAlive = raw.get(PropertyId.SERVER_KEEP_ALIVE)
-  if (serverKeepAlive !== undefined) {
-    props.serverKeepAlive = serverKeepAlive
-  }
-
-  const respInfo = raw.get(PropertyId.RESPONSE_INFORMATION)
-  if (respInfo !== undefined) {
-    props.responseInformation = respInfo
-  }
-
-  const serverRef = raw.get(PropertyId.SERVER_REFERENCE)
-  if (serverRef !== undefined) {
-    props.serverReference = serverRef
-  }
-
-  const authMethod = raw.get(PropertyId.AUTHENTICATION_METHOD)
-  if (authMethod !== undefined) {
-    props.authenticationMethod = authMethod
-  }
-
-  const authData = raw.get(PropertyId.AUTHENTICATION_DATA)
-  if (authData !== undefined) {
-    props.authenticationData = authData
-  }
-
-  const userProps = raw.get(PropertyId.USER_PROPERTY)
-  if (userProps !== undefined) {
-    props.userProperties = userProps
-  }
-
+  const props: Mutable<ConnackProperties> = {}
+  setDefined(props, "sessionExpiryInterval", readValue(raw, PropertyId.SESSION_EXPIRY_INTERVAL))
+  setDefined(props, "receiveMaximum", readValue(raw, PropertyId.RECEIVE_MAXIMUM))
+  setDefined(props, "maximumQoS", readBit(raw, PropertyId.MAXIMUM_QOS))
+  setDefined(props, "retainAvailable", readBoolean(raw, PropertyId.RETAIN_AVAILABLE))
+  setDefined(props, "maximumPacketSize", readValue(raw, PropertyId.MAXIMUM_PACKET_SIZE))
+  setDefined(
+    props,
+    "assignedClientIdentifier",
+    readValue(raw, PropertyId.ASSIGNED_CLIENT_IDENTIFIER)
+  )
+  setDefined(props, "topicAliasMaximum", readValue(raw, PropertyId.TOPIC_ALIAS_MAXIMUM))
+  setDefined(props, "reasonString", readValue(raw, PropertyId.REASON_STRING))
+  setDefined(
+    props,
+    "wildcardSubscriptionAvailable",
+    readBoolean(raw, PropertyId.WILDCARD_SUBSCRIPTION_AVAILABLE)
+  )
+  setDefined(
+    props,
+    "subscriptionIdentifiersAvailable",
+    readBoolean(raw, PropertyId.SUBSCRIPTION_IDENTIFIER_AVAILABLE)
+  )
+  setDefined(
+    props,
+    "sharedSubscriptionAvailable",
+    readBoolean(raw, PropertyId.SHARED_SUBSCRIPTION_AVAILABLE)
+  )
+  setDefined(props, "serverKeepAlive", readValue(raw, PropertyId.SERVER_KEEP_ALIVE))
+  setDefined(props, "responseInformation", readValue(raw, PropertyId.RESPONSE_INFORMATION))
+  setDefined(props, "serverReference", readValue(raw, PropertyId.SERVER_REFERENCE))
+  setDefined(props, "authenticationMethod", readValue(raw, PropertyId.AUTHENTICATION_METHOD))
+  setDefined(props, "authenticationData", readValue(raw, PropertyId.AUTHENTICATION_DATA))
+  setDefined(props, "userProperties", readList(raw, PropertyId.USER_PROPERTY))
   return props
 }
 
@@ -913,48 +1041,15 @@ export function parseConnackProperties(raw: RawProperties): ConnackProperties {
  * Parse RawProperties to PublishProperties.
  */
 export function parsePublishProperties(raw: RawProperties): PublishProperties {
-  const props: Record<string, unknown> = {}
-
-  const payloadFormat = raw.get(PropertyId.PAYLOAD_FORMAT_INDICATOR)
-  if (payloadFormat !== undefined) {
-    props.payloadFormatIndicator = payloadFormat
-  }
-
-  const msgExpiry = raw.get(PropertyId.MESSAGE_EXPIRY_INTERVAL)
-  if (msgExpiry !== undefined) {
-    props.messageExpiryInterval = msgExpiry
-  }
-
-  const topicAlias = raw.get(PropertyId.TOPIC_ALIAS)
-  if (topicAlias !== undefined) {
-    props.topicAlias = topicAlias
-  }
-
-  const respTopic = raw.get(PropertyId.RESPONSE_TOPIC)
-  if (respTopic !== undefined) {
-    props.responseTopic = respTopic
-  }
-
-  const corrData = raw.get(PropertyId.CORRELATION_DATA)
-  if (corrData !== undefined) {
-    props.correlationData = corrData
-  }
-
-  const subIds = raw.get(PropertyId.SUBSCRIPTION_IDENTIFIER)
-  if (subIds !== undefined) {
-    props.subscriptionIdentifiers = subIds
-  }
-
-  const contentType = raw.get(PropertyId.CONTENT_TYPE)
-  if (contentType !== undefined) {
-    props.contentType = contentType
-  }
-
-  const userProps = raw.get(PropertyId.USER_PROPERTY)
-  if (userProps !== undefined) {
-    props.userProperties = userProps
-  }
-
+  const props: Mutable<PublishProperties> = {}
+  setDefined(props, "payloadFormatIndicator", readBit(raw, PropertyId.PAYLOAD_FORMAT_INDICATOR))
+  setDefined(props, "messageExpiryInterval", readValue(raw, PropertyId.MESSAGE_EXPIRY_INTERVAL))
+  setDefined(props, "topicAlias", readValue(raw, PropertyId.TOPIC_ALIAS))
+  setDefined(props, "responseTopic", readValue(raw, PropertyId.RESPONSE_TOPIC))
+  setDefined(props, "correlationData", readValue(raw, PropertyId.CORRELATION_DATA))
+  setDefined(props, "subscriptionIdentifiers", readList(raw, PropertyId.SUBSCRIPTION_IDENTIFIER))
+  setDefined(props, "contentType", readValue(raw, PropertyId.CONTENT_TYPE))
+  setDefined(props, "userProperties", readList(raw, PropertyId.USER_PROPERTY))
   return props
 }
 
@@ -962,18 +1057,9 @@ export function parsePublishProperties(raw: RawProperties): PublishProperties {
  * Parse RawProperties to PubAckProperties.
  */
 export function parsePubAckProperties(raw: RawProperties): PubAckProperties {
-  const props: Record<string, unknown> = {}
-
-  const reasonStr = raw.get(PropertyId.REASON_STRING)
-  if (reasonStr !== undefined) {
-    props.reasonString = reasonStr
-  }
-
-  const userProps = raw.get(PropertyId.USER_PROPERTY)
-  if (userProps !== undefined) {
-    props.userProperties = userProps
-  }
-
+  const props: Mutable<PubAckProperties> = {}
+  setDefined(props, "reasonString", readValue(raw, PropertyId.REASON_STRING))
+  setDefined(props, "userProperties", readList(raw, PropertyId.USER_PROPERTY))
   return props
 }
 
@@ -981,21 +1067,13 @@ export function parsePubAckProperties(raw: RawProperties): PubAckProperties {
  * Parse RawProperties to SubscribeProperties.
  */
 export function parseSubscribeProperties(raw: RawProperties): SubscribeProperties {
-  const props: Record<string, unknown> = {}
-
-  const subId = raw.get(PropertyId.SUBSCRIPTION_IDENTIFIER)
-  if (subId !== undefined) {
-    const ids = subId as number[]
-    if (ids.length > 0) {
-      props.subscriptionIdentifier = ids[0]
-    }
-  }
-
-  const userProps = raw.get(PropertyId.USER_PROPERTY)
-  if (userProps !== undefined) {
-    props.userProperties = userProps
-  }
-
+  const props: Mutable<SubscribeProperties> = {}
+  setDefined(
+    props,
+    "subscriptionIdentifier",
+    readList(raw, PropertyId.SUBSCRIPTION_IDENTIFIER)?.[0]
+  )
+  setDefined(props, "userProperties", readList(raw, PropertyId.USER_PROPERTY))
   return props
 }
 
@@ -1003,18 +1081,9 @@ export function parseSubscribeProperties(raw: RawProperties): SubscribePropertie
  * Parse RawProperties to SubackProperties.
  */
 export function parseSubackProperties(raw: RawProperties): SubackProperties {
-  const props: Record<string, unknown> = {}
-
-  const reasonStr = raw.get(PropertyId.REASON_STRING)
-  if (reasonStr !== undefined) {
-    props.reasonString = reasonStr
-  }
-
-  const userProps = raw.get(PropertyId.USER_PROPERTY)
-  if (userProps !== undefined) {
-    props.userProperties = userProps
-  }
-
+  const props: Mutable<SubackProperties> = {}
+  setDefined(props, "reasonString", readValue(raw, PropertyId.REASON_STRING))
+  setDefined(props, "userProperties", readList(raw, PropertyId.USER_PROPERTY))
   return props
 }
 
@@ -1022,13 +1091,8 @@ export function parseSubackProperties(raw: RawProperties): SubackProperties {
  * Parse RawProperties to UnsubscribeProperties.
  */
 export function parseUnsubscribeProperties(raw: RawProperties): UnsubscribeProperties {
-  const props: Record<string, unknown> = {}
-
-  const userProps = raw.get(PropertyId.USER_PROPERTY)
-  if (userProps !== undefined) {
-    props.userProperties = userProps
-  }
-
+  const props: Mutable<UnsubscribeProperties> = {}
+  setDefined(props, "userProperties", readList(raw, PropertyId.USER_PROPERTY))
   return props
 }
 
@@ -1036,18 +1100,9 @@ export function parseUnsubscribeProperties(raw: RawProperties): UnsubscribePrope
  * Parse RawProperties to UnsubackProperties.
  */
 export function parseUnsubackProperties(raw: RawProperties): UnsubackProperties {
-  const props: Record<string, unknown> = {}
-
-  const reasonStr = raw.get(PropertyId.REASON_STRING)
-  if (reasonStr !== undefined) {
-    props.reasonString = reasonStr
-  }
-
-  const userProps = raw.get(PropertyId.USER_PROPERTY)
-  if (userProps !== undefined) {
-    props.userProperties = userProps
-  }
-
+  const props: Mutable<UnsubackProperties> = {}
+  setDefined(props, "reasonString", readValue(raw, PropertyId.REASON_STRING))
+  setDefined(props, "userProperties", readList(raw, PropertyId.USER_PROPERTY))
   return props
 }
 
@@ -1055,28 +1110,11 @@ export function parseUnsubackProperties(raw: RawProperties): UnsubackProperties 
  * Parse RawProperties to DisconnectProperties.
  */
 export function parseDisconnectProperties(raw: RawProperties): DisconnectProperties {
-  const props: Record<string, unknown> = {}
-
-  const sessionExpiry = raw.get(PropertyId.SESSION_EXPIRY_INTERVAL)
-  if (sessionExpiry !== undefined) {
-    props.sessionExpiryInterval = sessionExpiry
-  }
-
-  const reasonStr = raw.get(PropertyId.REASON_STRING)
-  if (reasonStr !== undefined) {
-    props.reasonString = reasonStr
-  }
-
-  const serverRef = raw.get(PropertyId.SERVER_REFERENCE)
-  if (serverRef !== undefined) {
-    props.serverReference = serverRef
-  }
-
-  const userProps = raw.get(PropertyId.USER_PROPERTY)
-  if (userProps !== undefined) {
-    props.userProperties = userProps
-  }
-
+  const props: Mutable<DisconnectProperties> = {}
+  setDefined(props, "sessionExpiryInterval", readValue(raw, PropertyId.SESSION_EXPIRY_INTERVAL))
+  setDefined(props, "reasonString", readValue(raw, PropertyId.REASON_STRING))
+  setDefined(props, "serverReference", readValue(raw, PropertyId.SERVER_REFERENCE))
+  setDefined(props, "userProperties", readList(raw, PropertyId.USER_PROPERTY))
   return props
 }
 
@@ -1084,27 +1122,10 @@ export function parseDisconnectProperties(raw: RawProperties): DisconnectPropert
  * Parse RawProperties to AuthProperties.
  */
 export function parseAuthProperties(raw: RawProperties): AuthProperties {
-  const props: Record<string, unknown> = {}
-
-  const authMethod = raw.get(PropertyId.AUTHENTICATION_METHOD)
-  if (authMethod !== undefined) {
-    props.authenticationMethod = authMethod
-  }
-
-  const authData = raw.get(PropertyId.AUTHENTICATION_DATA)
-  if (authData !== undefined) {
-    props.authenticationData = authData
-  }
-
-  const reasonStr = raw.get(PropertyId.REASON_STRING)
-  if (reasonStr !== undefined) {
-    props.reasonString = reasonStr
-  }
-
-  const userProps = raw.get(PropertyId.USER_PROPERTY)
-  if (userProps !== undefined) {
-    props.userProperties = userProps
-  }
-
+  const props: Mutable<AuthProperties> = {}
+  setDefined(props, "authenticationMethod", readValue(raw, PropertyId.AUTHENTICATION_METHOD))
+  setDefined(props, "authenticationData", readValue(raw, PropertyId.AUTHENTICATION_DATA))
+  setDefined(props, "reasonString", readValue(raw, PropertyId.REASON_STRING))
+  setDefined(props, "userProperties", readList(raw, PropertyId.USER_PROPERTY))
   return props
 }

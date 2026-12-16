@@ -118,15 +118,18 @@ writer
 const packet = writer.toUint8Array()
 ```
 
-`decodePacket` returns a Result for bytes a peer sent. `encodePacket` throws an `EncodeError` (a
-`RangeError` with a stable `code`) for a packet the MQTT specification forbids sending, and writes
-nothing: a QoS 1 or 2 PUBLISH with no packet identifier, an empty SUBSCRIBE or UNSUBSCRIBE, a 3.1.1
-password with no username, a refusing CONNACK that reports a session, Maximum QoS 2 in a CONNACK, an
-AUTH on 3.1.1, or a 5.0 UNSUBACK with no reason codes. A number its field can't carry (too large,
-negative, fractional, or 0 where the specification forbids it) throws one too, with code
-`VALUE_OUT_OF_RANGE` and the field's name, instead of wrapping to another value. Pass
-`{ sender: "server" }` as its third argument to check the rules that bind only a server too: no
-Session Expiry Interval in DISCONNECT. `MqttWire` always does.
+`decodePacket` returns a Result for bytes a peer sent. It refuses a property in a packet the
+specification's table doesn't list it for, and a property value the specification forbids. Pass
+`{ sender: "client" }` in its options to check the rules that bind only a client too: no
+Subscription Identifier in PUBLISH. `encodePacket` throws an `EncodeError` (a `RangeError` with a
+stable `code`) for a packet the MQTT specification forbids sending, and writes nothing: a QoS 1 or 2
+PUBLISH with no packet identifier, an empty SUBSCRIBE or UNSUBSCRIBE, a 3.1.1 password with no
+username, a refusing CONNACK that reports a session, Maximum QoS 2 in a CONNACK, an AUTH on 3.1.1,
+or a 5.0 UNSUBACK with no reason codes. A number its field can't carry (too large, negative,
+fractional, or 0 where the specification forbids it) throws one too, with code `VALUE_OUT_OF_RANGE`
+and the field's name, instead of wrapping to another value. Pass `{ sender: "server" }` as its third
+argument to check the rules that bind only a server too: no Session Expiry Interval in DISCONNECT.
+`MqttWire` always does.
 
 ```ts
 import { encodePacket, PacketType } from "@qualithm/mqtt-wire"
