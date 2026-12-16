@@ -50,6 +50,7 @@ export { type DecodedPacket, decodePacket } from "./decode.js"
 // Properties (for advanced use)
 export {
   type DecodeLimits,
+  type DecodeOptions,
   decodeProperties,
   encodeEmptyProperties,
   encodeProperties,

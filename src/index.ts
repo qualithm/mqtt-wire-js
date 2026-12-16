@@ -82,6 +82,7 @@ export type {
   ConnectProperties,
   DecodedPacket,
   DecodeLimits,
+  DecodeOptions,
   DisconnectPacket,
   DisconnectProperties,
   EncodeOptions,

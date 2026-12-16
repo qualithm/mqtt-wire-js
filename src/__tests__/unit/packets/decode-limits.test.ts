@@ -90,7 +90,7 @@ function entries(count: number, withOptions: boolean, trailing: boolean): number
 describe("decodeProperties limits", () => {
   it("decodes a block at maximumUserProperties", () => {
     const reader = new BinaryReader(propertyBlock(userPropertyBody(LIMIT, false)))
-    const result = decodeProperties(reader, { maximumUserProperties: LIMIT })
+    const result = decodeProperties(reader, PacketType.PUBLISH, { maximumUserProperties: LIMIT })
 
     expect(result.ok).toBe(true)
     if (result.ok) {
@@ -103,7 +103,7 @@ describe("decodeProperties limits", () => {
     const bytes = propertyBlock(body)
     const prefix = bytes.length - body.length
     const reader = new BinaryReader(bytes)
-    const result = decodeProperties(reader, { maximumUserProperties: LIMIT })
+    const result = decodeProperties(reader, PacketType.PUBLISH, { maximumUserProperties: LIMIT })
 
     expect(result.ok).toBe(false)
     if (!result.ok) {
@@ -115,7 +115,7 @@ describe("decodeProperties limits", () => {
 
   it("reads the malformed pair when no limit is set", () => {
     const reader = new BinaryReader(propertyBlock(userPropertyBody(LIMIT, true)))
-    const result = decodeProperties(reader)
+    const result = decodeProperties(reader, PacketType.PUBLISH)
 
     expect(result.ok).toBe(false)
     if (!result.ok) {
@@ -125,7 +125,7 @@ describe("decodeProperties limits", () => {
 
   it("refuses every user property when maximumUserProperties is 0", () => {
     const reader = new BinaryReader(propertyBlock(userPropertyBody(0, true)))
-    const result = decodeProperties(reader, { maximumUserProperties: 0 })
+    const result = decodeProperties(reader, PacketType.PUBLISH, { maximumUserProperties: 0 })
 
     expect(result.ok).toBe(false)
     if (!result.ok) {
@@ -136,7 +136,7 @@ describe("decodeProperties limits", () => {
   it("does not count other properties against maximumUserProperties", () => {
     const body = [PropertyId.PAYLOAD_FORMAT_INDICATOR, 1, ...userPropertyBody(1, false)]
     const reader = new BinaryReader(propertyBlock(body))
-    const result = decodeProperties(reader, { maximumUserProperties: 1 })
+    const result = decodeProperties(reader, PacketType.PUBLISH, { maximumUserProperties: 1 })
 
     expect(result.ok).toBe(true)
   })
@@ -144,7 +144,9 @@ describe("decodeProperties limits", () => {
   it("decodes a block at maximumPropertyBytes", () => {
     const body = userPropertyBody(4, false)
     const reader = new BinaryReader(propertyBlock(body))
-    const result = decodeProperties(reader, { maximumPropertyBytes: body.length })
+    const result = decodeProperties(reader, PacketType.PUBLISH, {
+      maximumPropertyBytes: body.length
+    })
 
     expect(result.ok).toBe(true)
   })
@@ -153,7 +155,9 @@ describe("decodeProperties limits", () => {
     // Every pair is malformed, so reading even one would fail differently.
     const body = [...MALFORMED_PAIR, ...MALFORMED_PAIR]
     const reader = new BinaryReader(propertyBlock(body))
-    const result = decodeProperties(reader, { maximumPropertyBytes: body.length - 1 })
+    const result = decodeProperties(reader, PacketType.PUBLISH, {
+      maximumPropertyBytes: body.length - 1
+    })
 
     expect(result.ok).toBe(false)
     if (!result.ok) {
@@ -166,7 +170,7 @@ describe("decodeProperties limits", () => {
     const writer = new BinaryWriter()
     writer.writeVariableByteInteger(100_000)
     const reader = new BinaryReader(writer.toUint8Array())
-    const result = decodeProperties(reader, { maximumPropertyBytes: 1024 })
+    const result = decodeProperties(reader, PacketType.PUBLISH, { maximumPropertyBytes: 1024 })
 
     expect(result.ok).toBe(false)
     if (!result.ok) {

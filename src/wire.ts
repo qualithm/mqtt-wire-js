@@ -11,7 +11,7 @@
 import { PacketArrivals, StreamFramer } from "./codec/framing.js"
 import { PacketType } from "./constants.js"
 import {
-  type DecodeLimits,
+  type DecodeOptions,
   decodePacket,
   type EncodeOptions,
   encodePacket
@@ -382,8 +382,8 @@ export class MqttWire {
   private receivesInFlight = 0
   /** The server's Receive Maximum for inbound publishes. */
   private readonly serverReceiveMaximum: number
-  /** Per-packet decode bounds from the options. */
-  private readonly decodeLimits: DecodeLimits
+  /** Per-packet decode bounds from the options; every inbound packet is the client's. */
+  private readonly decodeOptions: DecodeOptions
 
   // Client info from CONNECT
   private _clientId: string | null = null
@@ -407,7 +407,8 @@ export class MqttWire {
     this.options = resolveOptions(options)
     this.framer = new StreamFramer(this.options.maximumPacketSize)
     this.serverReceiveMaximum = Math.max(1, Math.min(65535, this.options.receiveMaximum))
-    this.decodeLimits = {
+    this.decodeOptions = {
+      sender: "client",
       maximumUserProperties: this.options.maximumUserProperties,
       maximumPropertyBytes: this.options.maximumPropertyBytes,
       maximumSubscriptionsPerPacket: this.options.maximumSubscriptionsPerPacket
@@ -589,7 +590,7 @@ export class MqttWire {
         frame.packetData,
         this.protocolVersion,
         0,
-        this.decodeLimits
+        this.decodeOptions
       )
       if (!decodeResult.ok) {
         await this.handleProtocolError(protocolErrorFromDecode(decodeResult.error))

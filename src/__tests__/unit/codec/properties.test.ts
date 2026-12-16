@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest"
 
 import { BinaryReader } from "../../../codec/reader.js"
 import { BinaryWriter } from "../../../codec/writer.js"
-import { PropertyId } from "../../../constants.js"
+import { PacketType, PropertyId } from "../../../constants.js"
 import {
   buildAuthProperties,
   buildConnackProperties,
@@ -132,7 +132,7 @@ describe("properties", () => {
       expect(bytes[0]).toBe(0)
 
       const reader = new BinaryReader(bytes)
-      const result = decodeProperties(reader)
+      const result = decodeProperties(reader, PacketType.PUBLISH)
       expect(result.ok).toBe(true)
       if (result.ok) {
         expect(result.value.size).toBe(0)
@@ -147,7 +147,7 @@ describe("properties", () => {
       const bytes = writer.toUint8Array()
 
       const reader = new BinaryReader(bytes)
-      const result = decodeProperties(reader)
+      const result = decodeProperties(reader, PacketType.CONNACK)
 
       expect(result.ok).toBe(true)
       if (result.ok) {
@@ -163,7 +163,7 @@ describe("properties", () => {
       const bytes = writer.toUint8Array()
 
       const reader = new BinaryReader(bytes)
-      const result = decodeProperties(reader)
+      const result = decodeProperties(reader, PacketType.PUBLISH)
 
       expect(result.ok).toBe(true)
       if (result.ok) {
@@ -179,7 +179,7 @@ describe("properties", () => {
       const bytes = writer.toUint8Array()
 
       const reader = new BinaryReader(bytes)
-      const result = decodeProperties(reader)
+      const result = decodeProperties(reader, PacketType.PUBLISH)
 
       expect(result.ok).toBe(true)
       if (result.ok) {
@@ -195,7 +195,7 @@ describe("properties", () => {
       const bytes = writer.toUint8Array()
 
       const reader = new BinaryReader(bytes)
-      const result = decodeProperties(reader)
+      const result = decodeProperties(reader, PacketType.PUBLISH)
 
       expect(result.ok).toBe(true)
       if (result.ok) {
@@ -212,7 +212,7 @@ describe("properties", () => {
       const bytes = writer.toUint8Array()
 
       const reader = new BinaryReader(bytes)
-      const result = decodeProperties(reader)
+      const result = decodeProperties(reader, PacketType.CONNECT)
 
       expect(result.ok).toBe(true)
       if (result.ok) {
@@ -228,7 +228,7 @@ describe("properties", () => {
       const bytes = writer.toUint8Array()
 
       const reader = new BinaryReader(bytes)
-      const result = decodeProperties(reader)
+      const result = decodeProperties(reader, PacketType.PUBLISH)
 
       expect(result.ok).toBe(true)
       if (result.ok) {
@@ -253,7 +253,7 @@ describe("properties", () => {
       const bytes = writer.toUint8Array()
 
       const reader = new BinaryReader(bytes)
-      const result = decodeProperties(reader)
+      const result = decodeProperties(reader, PacketType.PUBLISH)
 
       expect(result.ok).toBe(true)
       if (result.ok) {
@@ -273,7 +273,7 @@ describe("properties", () => {
       const bytes = writer.toUint8Array()
 
       const reader = new BinaryReader(bytes)
-      const result = decodeProperties(reader)
+      const result = decodeProperties(reader, PacketType.PUBLISH)
 
       expect(result.ok).toBe(true)
       if (result.ok) {
@@ -289,7 +289,7 @@ describe("properties", () => {
       const bytes = writer.toUint8Array()
 
       const reader = new BinaryReader(bytes)
-      const result = decodeProperties(reader)
+      const result = decodeProperties(reader, PacketType.PUBLISH)
 
       expect(result.ok).toBe(true)
       if (result.ok) {
@@ -307,7 +307,7 @@ describe("properties", () => {
       ])
 
       const reader = new BinaryReader(bytes)
-      const result = decodeProperties(reader)
+      const result = decodeProperties(reader, PacketType.PUBLISH)
 
       expect(result.ok).toBe(false)
       if (!result.ok) {
@@ -329,7 +329,7 @@ describe("properties", () => {
       fullBytes[0] = fullBytes.length - 1
 
       const reader = new BinaryReader(fullBytes)
-      const result = decodeProperties(reader)
+      const result = decodeProperties(reader, PacketType.PUBLISH)
 
       expect(result.ok).toBe(false)
       if (!result.ok) {
@@ -343,7 +343,7 @@ describe("properties", () => {
       ])
 
       const reader = new BinaryReader(bytes)
-      const result = decodeProperties(reader)
+      const result = decodeProperties(reader, PacketType.PUBLISH)
 
       expect(result.ok).toBe(false)
       if (!result.ok) {

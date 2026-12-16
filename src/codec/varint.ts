@@ -182,6 +182,17 @@ export function decodeVariableByteInteger(
     value += (encodedByte & 0x7f) * multiplier
 
     if ((encodedByte & 0x80) === 0) {
+      if (encodedByte === 0 && bytesRead > 1) {
+        // A last byte of 0 adds nothing: the value fits in fewer bytes [MQTT-1.5.5-1]
+        return err(
+          decodeError(
+            "MALFORMED_VARINT",
+            "variable byte integer is not in its shortest form",
+            "§1.5.5",
+            offset
+          )
+        )
+      }
       // No continuation bit, we're done
       return ok({ value, bytesRead })
     }
