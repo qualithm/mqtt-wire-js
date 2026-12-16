@@ -1,9 +1,43 @@
 import { describe, expect, it } from "vitest"
 
 import { PacketType } from "../../../constants.js"
-import { allValidFixtures, fixtures, fromAscii, fromHex } from "../../../testing/index.js"
+import { decodePacket } from "../../../packets/decode.js"
+import { encodePacket } from "../../../packets/encode.js"
+import {
+  allValidFixtures,
+  decodeOnlyFixtures,
+  fixtures,
+  fromAscii,
+  fromHex
+} from "../../../testing/index.js"
+
+/** Space-separated hex, so a failure shows which byte differs. */
+function fromBytes(bytes: Uint8Array): string {
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join(" ")
+}
 
 describe("testing/fixtures", () => {
+  describe("against the codec", () => {
+    it.each(allValidFixtures)("$name encodes to its bytes", ({ packet, version, bytes }) => {
+      expect(fromBytes(encodePacket(packet, version))).toBe(fromBytes(bytes))
+    })
+
+    it.each([...allValidFixtures, ...decodeOnlyFixtures])(
+      "$name decodes from its bytes",
+      ({ packet, version, bytes }) => {
+        expect(decodePacket(bytes, version)).toEqual({
+          ok: true,
+          value: { packet, bytesRead: bytes.length }
+        })
+      }
+    )
+
+    it.each(fixtures.malformed)("$name fails with $expectedError", (fixture) => {
+      const result = decodePacket(fixture.bytes, fixture.version)
+      expect(!result.ok && result.error.code).toBe(fixture.expectedError)
+    })
+  })
+
   describe("fromHex", () => {
     it("converts hex string to Uint8Array", () => {
       const result = fromHex("01 02 03")
