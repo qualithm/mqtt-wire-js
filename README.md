@@ -181,6 +181,21 @@ filter.
 On MQTT 5.0 the packet your hook gets leaves the malformed filters out. Answer the ones in it, and
 the wire puts 0x8F in the others' places.
 
+### Subscription Identifiers
+
+An MQTT 5.0 client may give a SUBSCRIBE an identifier, and the server must put it on every PUBLISH
+that matches the subscription. The wire does this for you: it records the identifier of each filter
+your SUBACK grants, drops it when the client unsubscribes or subscribes again without one, and
+`publish()` adds every identifier the topic matches. A shared subscription matches by the filter
+after its group.
+
+The wire knows only the subscriptions made on its own connection. When you resume a stored session
+(a CONNACK with `sessionPresent` true), or deliver for a subscription it can't see, pass
+`properties.subscriptionIdentifiers` to `publish()`; it then adds none of its own.
+
+To turn identifiers off, advertise `subscriptionIdentifiersAvailable: false` in your `onConnect`
+CONNACK. A SUBSCRIBE that carries one then ends the session with DISCONNECT 0xA1.
+
 ### Server capabilities
 
 These options say what the server accepts. The wire enforces each one, and advertises it in the MQTT
