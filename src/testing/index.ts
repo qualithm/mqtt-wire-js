@@ -128,6 +128,7 @@ export {
   allValidFixtures,
   connackFixtures,
   connectFixtures,
+  decodeOnlyFixtures,
   disconnectFixtures,
   edgeCaseFixtures,
   fixtures,

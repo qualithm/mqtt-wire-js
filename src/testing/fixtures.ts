@@ -8,9 +8,12 @@
  * ```ts
  * import { fixtures } from "@qualithm/mqtt-wire/testing"
  *
- * for (const fixture of fixtures.connect) {
- *   const encoded = encodePacket(fixture.packet, fixture.version)
- *   expect(encoded).toEqual(fixture.bytes)
+ * for (const { packet, version, bytes } of fixtures.connect) {
+ *   expect(encodePacket(packet, version)).toEqual(bytes)
+ *   expect(decodePacket(bytes, version)).toEqual({
+ *     ok: true,
+ *     value: { packet, bytesRead: bytes.length }
+ *   })
  * }
  * ```
  *
@@ -177,7 +180,7 @@ export const connectFixtures: PacketFixture<ConnectPacket>[] = [
       }
     },
     bytes: fromHex(
-      "10 1e 00 04 4d 51 54 54 05 02 00 3c 0b 11 00 00 0e 10 21 00 64 22 00 0a 00 02 63 31"
+      "10 1a 00 04 4d 51 54 54 05 02 00 3c 0b 11 00 00 0e 10 21 00 64 22 00 0a 00 02 63 31"
     )
   }
 ]
@@ -238,7 +241,7 @@ export const connackFixtures: PacketFixture<ConnackPacket>[] = [
         retainAvailable: true
       }
     },
-    bytes: fromHex("20 0b 00 00 08 21 00 14 22 00 0a 24 01 25 01")
+    bytes: fromHex("20 0d 00 00 0a 21 00 14 24 01 25 01 22 00 0a")
   },
   {
     name: "MQTT 5.0 CONNACK not authorized",
@@ -335,7 +338,7 @@ export const publishFixtures: PacketFixture<PublishPacket>[] = [
         contentType: "text/plain"
       }
     },
-    bytes: fromHex("30 18 00 01 74 11 02 00 00 00 3c 03 00 0a 74 65 78 74 2f 70 6c 61 69 6e 78")
+    bytes: fromHex("30 17 00 01 74 12 02 00 00 00 3c 03 00 0a 74 65 78 74 2f 70 6c 61 69 6e 78")
   },
   {
     name: "MQTT 3.1.1 QoS 1 PUBLISH",
@@ -350,7 +353,7 @@ export const publishFixtures: PacketFixture<PublishPacket>[] = [
       dup: false,
       payload: fromAscii("hello")
     },
-    bytes: fromHex("32 0e 00 04 74 65 73 74 00 01 68 65 6c 6c 6f")
+    bytes: fromHex("32 0d 00 04 74 65 73 74 00 01 68 65 6c 6c 6f")
   }
 ]
 
@@ -447,6 +450,9 @@ export const pubcompFixtures: PacketFixture<PubcompPacket>[] = [
 // SUBSCRIBE Fixtures
 // -----------------------------------------------------------------------------
 
+/** The MQTT 5.0 subscription options a zero bit stands for, as the decoder reports them. */
+const DEFAULT_OPTIONS = { noLocal: false, retainAsPublished: false, retainHandling: 0 } as const
+
 /**
  * SUBSCRIBE packet fixtures.
  */
@@ -458,9 +464,9 @@ export const subscribeFixtures: PacketFixture<SubscribePacket>[] = [
     packet: {
       type: PacketType.SUBSCRIBE,
       packetId: 1,
-      subscriptions: [{ topicFilter: "a/b", options: { qos: 1 } }]
+      subscriptions: [{ topicFilter: "a/b", options: { qos: 1, ...DEFAULT_OPTIONS } }]
     },
-    bytes: fromHex("82 0a 00 01 00 00 03 61 2f 62 01")
+    bytes: fromHex("82 09 00 01 00 00 03 61 2f 62 01")
   },
   {
     name: "MQTT 5.0 SUBSCRIBE multiple topics",
@@ -470,11 +476,11 @@ export const subscribeFixtures: PacketFixture<SubscribePacket>[] = [
       type: PacketType.SUBSCRIBE,
       packetId: 1,
       subscriptions: [
-        { topicFilter: "a/#", options: { qos: 0 } },
-        { topicFilter: "b/+", options: { qos: 2 } }
+        { topicFilter: "a/#", options: { qos: 0, ...DEFAULT_OPTIONS } },
+        { topicFilter: "b/+", options: { qos: 2, ...DEFAULT_OPTIONS } }
       ]
     },
-    bytes: fromHex("82 10 00 01 00 00 03 61 2f 23 00 00 03 62 2f 2b 02")
+    bytes: fromHex("82 0f 00 01 00 00 03 61 2f 23 00 00 03 62 2f 2b 02")
   },
   {
     name: "MQTT 3.1.1 SUBSCRIBE",
@@ -506,7 +512,7 @@ export const subscribeFixtures: PacketFixture<SubscribePacket>[] = [
         }
       ]
     },
-    bytes: fromHex("82 08 00 01 00 00 01 74 1d")
+    bytes: fromHex("82 07 00 01 00 00 01 74 1d")
   }
 ]
 
@@ -686,7 +692,7 @@ export const disconnectFixtures: PacketFixture<DisconnectPacket>[] = [
       type: PacketType.DISCONNECT,
       reasonCode: 0x04 // Disconnect with will message
     },
-    bytes: fromHex("e0 02 04 00")
+    bytes: fromHex("e0 01 04")
   },
   {
     name: "MQTT 3.1.1 DISCONNECT",
@@ -725,7 +731,7 @@ export const malformedFixtures: MalformedFixture[] = [
     name: "packet too short for type",
     bytes: fromHex("20 01 00"), // CONNACK needs at least 2 bytes
     version: "5.0",
-    expectedError: "INCOMPLETE",
+    expectedError: "MALFORMED_PACKET",
     specRef: "§3.2"
   },
   {
@@ -736,11 +742,12 @@ export const malformedFixtures: MalformedFixture[] = [
     specRef: "§2.1.2"
   },
   {
-    name: "invalid packet type 15",
+    // Type 15 is AUTH in 5.0, where these bytes are valid, and forbidden in 3.1.1
+    name: "invalid packet type 15 on MQTT 3.1.1",
     bytes: fromHex("f0 00"),
-    version: "5.0",
-    expectedError: "MALFORMED_PACKET",
-    specRef: "§2.1.2"
+    version: "3.1.1",
+    expectedError: "PROTOCOL_ERROR",
+    specRef: "§2.2.1"
   },
   {
     name: "CONNECT with invalid protocol name",
@@ -968,4 +975,21 @@ export const allValidFixtures: PacketFixture[] = [
   ...pingreqFixtures,
   ...pingrespFixtures,
   ...disconnectFixtures
+]
+
+/**
+ * Valid packets whose bytes aren't the shortest form: the decoder accepts
+ * them, and the encoder emits fewer bytes for the same packet.
+ */
+export const decodeOnlyFixtures: PacketFixture[] = [
+  {
+    name: "MQTT 5.0 DISCONNECT with an explicit zero property length",
+    version: "5.0",
+    specRef: "§3.14.2.2.1",
+    packet: {
+      type: PacketType.DISCONNECT,
+      reasonCode: 0x04
+    },
+    bytes: fromHex("e0 02 04 00")
+  }
 ]
