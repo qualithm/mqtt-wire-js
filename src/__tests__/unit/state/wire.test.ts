@@ -5442,3 +5442,126 @@ describe("MqttWire server capabilities", () => {
     }
   )
 })
+
+describe("MqttWire Subscription Identifiers [MQTT-3.3.4-3]", () => {
+  type Publish = (
+    topic: string,
+    properties?: PublishPacket["properties"]
+  ) => Promise<readonly number[] | undefined>
+
+  /** A connected wire, and a publish that reports the identifiers it sent. */
+  async function connected(
+    hooks: Partial<LifecycleHooks> = {}
+  ): Promise<{ wire: MqttWire; publish: Publish; sentPackets: Uint8Array[] }> {
+    const { wire, sentPackets } = createWire(hooks)
+    await connectClient(wire)
+    const publish: Publish = async (topic, properties) => {
+      await wire.publish(topic, new Uint8Array([1]), { properties })
+      const decoded = decodePacket(sentPackets[sentPackets.length - 1], "5.0")
+      return decoded.ok
+        ? (decoded.value.packet as PublishPacket).properties?.subscriptionIdentifiers
+        : undefined
+    }
+    return { wire, publish, sentPackets }
+  }
+
+  async function subscribe(wire: MqttWire, filter: string, identifier?: number): Promise<void> {
+    await receivePacket(wire, {
+      type: PacketType.SUBSCRIBE,
+      packetId: 1,
+      subscriptions: [{ topicFilter: filter, options: { qos: 0 } }],
+      properties: identifier === undefined ? undefined : { subscriptionIdentifier: identifier }
+    })
+  }
+
+  it("puts a matching subscription's identifier on a PUBLISH", async () => {
+    const { wire, publish } = await connected()
+    await subscribe(wire, "command/#", 42)
+
+    expect(await publish("command/x")).toEqual([42])
+    expect(await publish("other")).toBeUndefined()
+  })
+
+  it("puts every matching identifier on it once", async () => {
+    const { wire, publish } = await connected()
+    await subscribe(wire, "a/#", 1)
+    await subscribe(wire, "a/+", 2)
+    await subscribe(wire, "a/b", 2)
+    await subscribe(wire, "$share/g/a/b", 3)
+    expect(await publish("a/b")).toEqual([1, 2, 3])
+  })
+
+  it("stops after UNSUBSCRIBE, or a new SUBSCRIBE without one", async () => {
+    const { wire, publish } = await connected()
+    await subscribe(wire, "a", 1)
+    await subscribe(wire, "b", 2)
+    await receivePacket(wire, { type: PacketType.UNSUBSCRIBE, packetId: 1, topicFilters: ["a"] })
+    await subscribe(wire, "b")
+
+    expect(await publish("a")).toBeUndefined()
+    expect(await publish("b")).toBeUndefined()
+  })
+
+  it("records nothing for a refused filter, and keeps the one it would replace", async () => {
+    let code: 0x00 | 0x87 = 0x87
+    const { wire, publish } = await connected({
+      onSubscribe: ({ packetId }) => ({ type: PacketType.SUBACK, packetId, reasonCodes: [code] })
+    })
+    await subscribe(wire, "a", 1)
+    expect(await publish("a")).toBeUndefined()
+
+    code = 0x00
+    await subscribe(wire, "a", 2)
+    code = 0x87
+    await subscribe(wire, "a", 3)
+    expect(await publish("a")).toEqual([2])
+  })
+
+  it("keeps an identifier whose UNSUBSCRIBE the hook refused", async () => {
+    const { wire, publish } = await connected({
+      onUnsubscribe: ({ packetId }) => ({
+        type: PacketType.UNSUBACK,
+        packetId,
+        reasonCodes: [0x87]
+      })
+    })
+    await subscribe(wire, "a", 1)
+    await receivePacket(wire, { type: PacketType.UNSUBSCRIBE, packetId: 1, topicFilters: ["a"] })
+    expect(await publish("a")).toEqual([1])
+  })
+
+  it("leaves identifiers the caller gives alone", async () => {
+    const { wire, publish } = await connected()
+    await subscribe(wire, "a", 1)
+    expect(await publish("a", { subscriptionIdentifiers: [9] })).toEqual([9])
+    expect(await publish("a", { subscriptionIdentifiers: [] })).toBeUndefined()
+  })
+
+  it("advertises nothing about them by default, which means available", async () => {
+    const { sentPackets } = await connected()
+    expect([...sentPackets[0]]).toEqual([0x20, 0x03, 0x00, 0x00, 0x00])
+  })
+
+  it("ends the session with 0xA1 for one when the CONNACK says none are available", async () => {
+    const { wire, sentPackets } = await connected({
+      onConnect: () => ({
+        type: PacketType.CONNACK,
+        sessionPresent: false,
+        reasonCode: 0x00,
+        properties: { subscriptionIdentifiersAvailable: false }
+      })
+    })
+    await subscribe(wire, "a")
+    expect(wire.isConnected).toBe(true)
+    await subscribe(wire, "a", 1)
+    expect([...sentPackets[sentPackets.length - 1]]).toEqual([0xe0, 0x01, 0xa1])
+  })
+
+  it("forgets them on reset()", async () => {
+    const { wire, publish } = await connected()
+    await subscribe(wire, "a", 1)
+    wire.reset()
+    await connectClient(wire)
+    expect(await publish("a")).toBeUndefined()
+  })
+})
