@@ -27,7 +27,9 @@ import type {
   PubrecPacket,
   PubrelPacket,
   SubackPacket,
-  UnsubackPacket
+  SubscribePacket,
+  UnsubackPacket,
+  UnsubscribePacket
 } from "./packets/types.js"
 import {
   CONNACK_REASON_CODES,
@@ -47,7 +49,12 @@ import {
   type MqttWireOptions,
   type PublishOutcome
 } from "./state/types.js"
-import { validateTopicName } from "./topic.js"
+import {
+  isSharedSubscription,
+  parseSharedSubscription,
+  validateTopicFilter,
+  validateTopicName
+} from "./topic.js"
 import {
   type DecodeError,
   type DecodeErrorCode,
@@ -274,6 +281,34 @@ function withoutDiagnostics(packet: MqttPacket): MqttPacket | undefined {
     userProperties?: unknown
   }
   return { ...packet, properties: rest }
+}
+
+/**
+ * The reason codes for a whole SUBSCRIBE or UNSUBSCRIBE: 0x8F (Topic Filter
+ * invalid) where `allowed` is false, and `codes`, given for the allowed
+ * filters alone, in the other places.
+ */
+function withRefusedFilters<T extends ReasonCode>(
+  allowed: readonly boolean[],
+  codes: readonly T[]
+): (T | 0x8f)[] {
+  if (!allowed.includes(false)) {
+    return [...codes]
+  }
+  const remaining = codes[Symbol.iterator]()
+  const merged: (T | 0x8f)[] = []
+  for (const isAllowed of allowed) {
+    if (!isAllowed) {
+      merged.push(0x8f)
+      continue
+    }
+    const next = remaining.next()
+    if (next.done === true) {
+      throw new Error(`hook answered with ${String(codes.length)} reason codes, too few`)
+    }
+    merged.push(next.value)
+  }
+  return merged
 }
 
 /** Let a timer not keep the process alive, where the runtime supports it. */
@@ -1072,6 +1107,12 @@ export class MqttWire {
       return
     }
 
+    const badTopic = this.checkTopicName(packet)
+    if (badTopic !== undefined) {
+      await this.handleProtocolError(badTopic)
+      return
+    }
+
     // Resolve topic alias
     let resolvedTopic = packet.topic
     if (this.protocolVersion === "5.0" && this.topicAliases) {
@@ -1116,6 +1157,46 @@ export class MqttWire {
     } else {
       await this.handleQoS2Publish(resolvedPacket, packetId)
     }
+  }
+
+  /**
+   * The error for a PUBLISH topic a client must not send. It is checked before
+   * an alias is set, so an alias never stands for a bad topic.
+   */
+  private checkTopicName(packet: PublishPacket): ProtocolError | undefined {
+    if (packet.topic === "" && this.protocolVersion === "5.0") {
+      // Empty means "use the alias"; with none it is a Protocol Error (§3.3.2.1).
+      return packet.properties?.topicAlias === undefined
+        ? new ProtocolError("publish has neither a topic name nor a topic alias", 0x82)
+        : undefined
+    }
+    // Wildcards [MQTT-3.3.2-2] and, on 3.1.1, an empty topic [MQTT-4.7.3-1]
+    const result = validateTopicName(packet.topic)
+    return result.ok ? undefined : new ProtocolError(result.error.message, 0x90, "INVALID_TOPIC")
+  }
+
+  /** Whether a client may subscribe to `filter` in this session's version. */
+  private isFilterAllowed(filter: string): boolean {
+    // Shared subscriptions exist only in 5.0; 3.1.1 reads "$share" as a plain level.
+    return this.protocolVersion === "5.0" && isSharedSubscription(filter)
+      ? parseSharedSubscription(filter).ok
+      : validateTopicFilter(filter).ok
+  }
+
+  /**
+   * Check the topic filters of a SUBSCRIBE or UNSUBSCRIBE before its hook runs.
+   * Resolves to whether each is allowed, or to undefined once a bad one has
+   * ended an MQTT 3.1.1 session, whose acknowledgements can't name it.
+   */
+  private async checkFilters(filters: readonly string[]): Promise<boolean[] | undefined> {
+    const allowed = filters.map((filter) => this.isFilterAllowed(filter))
+    if (this.protocolVersion !== "5.0" && allowed.includes(false)) {
+      await this.handleProtocolError(
+        new ProtocolError("invalid topic filter", 0x8f, "INVALID_TOPIC")
+      )
+      return undefined
+    }
+    return allowed
   }
 
   /**
@@ -1326,58 +1407,62 @@ export class MqttWire {
     }
   }
 
-  private async handleSubscribe(
-    packet: Parameters<typeof encodePacket>[0] & { type: 8 }
-  ): Promise<void> {
+  private async handleSubscribe(packet: SubscribePacket): Promise<void> {
     if (this.state !== "connected") {
       return
     }
+    const allowed = await this.checkFilters(packet.subscriptions.map((s) => s.topicFilter))
+    if (allowed === undefined) {
+      return
+    }
 
-    if (!this.hooks.onSubscribe) {
-      // No handler - grant all at requested QoS
-      const suback: SubackPacket = {
-        type: PacketType.SUBACK,
-        packetId: packet.packetId,
-        reasonCodes: packet.subscriptions.map((s) => s.options.qos)
+    const subscriptions = packet.subscriptions.filter((_, index) => allowed[index])
+    let suback: SubackPacket = {
+      type: PacketType.SUBACK,
+      packetId: packet.packetId,
+      // With no hook, grant each at its requested QoS
+      reasonCodes: subscriptions.map((s) => s.options.qos)
+    }
+    if (this.hooks.onSubscribe && subscriptions.length > 0) {
+      const { signal } = this.hookAbort
+      suback = await this.hooks.onSubscribe({ ...packet, subscriptions }, { signal })
+      if (signal.aborted || !this.isConnected) {
+        return
       }
-      await this.sendPacket(suback)
-      return
     }
-
-    // Call hook to get SUBACK
-    const { signal } = this.hookAbort
-    const suback = await this.hooks.onSubscribe(packet, { signal })
-    if (signal.aborted || !this.isConnected) {
-      return
-    }
-    await this.sendPacket(suback)
+    await this.sendPacket({
+      ...suback,
+      reasonCodes: withRefusedFilters(allowed, suback.reasonCodes)
+    })
   }
 
-  private async handleUnsubscribe(
-    packet: Parameters<typeof encodePacket>[0] & { type: 10 }
-  ): Promise<void> {
+  private async handleUnsubscribe(packet: UnsubscribePacket): Promise<void> {
     if (this.state !== "connected") {
       return
     }
+    const allowed = await this.checkFilters(packet.topicFilters)
+    if (allowed === undefined) {
+      return
+    }
 
-    if (!this.hooks.onUnsubscribe) {
-      // No handler - success for all
-      const unsuback: UnsubackPacket = {
-        type: PacketType.UNSUBACK,
-        packetId: packet.packetId,
-        reasonCodes: packet.topicFilters.map(() => 0x00)
+    const topicFilters = packet.topicFilters.filter((_, index) => allowed[index])
+    let unsuback: UnsubackPacket = {
+      type: PacketType.UNSUBACK,
+      packetId: packet.packetId,
+      // With no hook, succeed for each
+      reasonCodes: topicFilters.map(() => 0x00 as const)
+    }
+    if (this.hooks.onUnsubscribe && topicFilters.length > 0) {
+      const { signal } = this.hookAbort
+      unsuback = await this.hooks.onUnsubscribe({ ...packet, topicFilters }, { signal })
+      if (signal.aborted || !this.isConnected) {
+        return
       }
-      await this.sendPacket(unsuback)
-      return
     }
-
-    // Call hook to get UNSUBACK
-    const { signal } = this.hookAbort
-    const unsuback = await this.hooks.onUnsubscribe(packet, { signal })
-    if (signal.aborted || !this.isConnected) {
-      return
-    }
-    await this.sendPacket(unsuback)
+    await this.sendPacket({
+      ...unsuback,
+      reasonCodes: withRefusedFilters(allowed, unsuback.reasonCodes ?? [])
+    })
   }
 
   private async handlePingreq(): Promise<void> {
