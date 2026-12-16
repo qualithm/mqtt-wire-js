@@ -23,6 +23,22 @@ describe("testing/harness", () => {
       expect(harness.sentPackets[0].packet?.type).toBe(PacketType.CONNACK)
     })
 
+    it("sends a raw 3.1.1 CONNECT at level 4 before any clientConnect()", async () => {
+      const harness = new TestHarness()
+
+      await harness.sendPacket({
+        type: PacketType.CONNECT,
+        protocolVersion: "3.1.1",
+        clientId: "test",
+        cleanStart: true,
+        keepAlive: 60
+      })
+
+      expect(harness.version).toBe("3.1.1")
+      expect(harness.hookCalls.onConnect[0].protocolVersion).toBe("3.1.1")
+      expect([...harness.sentPackets[0].bytes]).toEqual([0x20, 0x02, 0x00, 0x00])
+    })
+
     it("records onConnect hook call", async () => {
       const harness = new TestHarness()
 

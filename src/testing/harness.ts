@@ -282,7 +282,6 @@ export class TestHarness {
       keepAlive: 60,
       ...options
     }
-    this._version = connect.protocolVersion
     await this.sendPacket(connect)
   }
 
@@ -380,9 +379,13 @@ export class TestHarness {
   }
 
   /**
-   * Send a raw packet to the wire.
+   * Send a raw packet to the wire. A CONNECT is encoded at its own
+   * `protocolVersion`, which every later packet then uses.
    */
   async sendPacket(packet: MqttPacket): Promise<void> {
+    if (packet.type === PacketType.CONNECT) {
+      this._version = packet.protocolVersion
+    }
     this.receivedPackets.push({ packet, timestamp: Date.now() })
     const data = encodePacket(packet, this._version)
     await this.wire.receive(data)

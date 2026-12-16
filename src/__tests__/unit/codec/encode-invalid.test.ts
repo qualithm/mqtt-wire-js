@@ -116,6 +116,28 @@ describe("encodePacket refuses invalid packets", () => {
   })
 })
 
+describe("encodePacket CONNECT version", () => {
+  const connect = {
+    type: PacketType.CONNECT,
+    clientId: "c",
+    cleanStart: true,
+    keepAlive: 60
+  } as const
+
+  it("encodes a 3.1.1 CONNECT at level 4 with no properties when no version is given", () => {
+    const bytes = encodePacket({ ...connect, protocolVersion: "3.1.1" })
+    // "MQTT", level 4, clean session, keepalive 60, then the client ID
+    expect([...bytes.slice(2)]).toEqual([0, 4, 77, 81, 84, 84, 4, 2, 0, 60, 0, 1, 99])
+    const decoded = decodePacket(bytes)
+    expect(decoded.ok && decoded.value.packet).toMatchObject({ protocolVersion: "3.1.1" })
+  })
+
+  it("throws when the version argument disagrees with the packet", () => {
+    expectRefused({ ...connect, protocolVersion: "3.1.1" }, "5.0")
+    expectRefused({ ...connect, protocolVersion: "5.0" }, "3.1.1")
+  })
+})
+
 describe("packet types", () => {
   it("require a packet identifier at QoS 1 and 2 only", () => {
     const base = {
