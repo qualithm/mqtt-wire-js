@@ -112,7 +112,7 @@
   },
   "overrides": {
     "@babel/core": "7.29.6",
-    "vite": "8.1.6",
+    "vite": "8.1.7",
     "ws": "8.23.0",
     "markdown-it": "14.3.3",
     "linkify-it": "5.0.2",
