@@ -301,16 +301,13 @@ export class TestHarness {
     } = {}
   ): Promise<void> {
     const qos = options.qos ?? 0
-    const packetId = qos > 0 ? (options.packetId ?? 1) : undefined
-
     const publish: PublishPacket = {
       type: PacketType.PUBLISH,
       topic,
       payload: typeof payload === "string" ? new TextEncoder().encode(payload) : payload,
-      qos,
+      ...(qos === 0 ? { qos } : { qos, packetId: options.packetId ?? 1 }),
       retain: options.retain ?? false,
       dup: options.dup ?? false,
-      packetId,
       properties: options.properties
     }
     await this.sendPacket(publish)

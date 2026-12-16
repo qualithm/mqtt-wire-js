@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, type Mock, vi } from "vitest"
 
+import { EncodeError } from "../../../codec/errors.js"
 import { PacketType } from "../../../constants.js"
 import { decodePacket } from "../../../packets/decode.js"
 import { encodePacket } from "../../../packets/encode.js"
@@ -2343,9 +2344,8 @@ describe("MqttWire inbound QoS 2 and flow control", () => {
     return {
       type: PacketType.PUBLISH,
       topic: "t",
-      packetId,
+      ...(qos === 0 ? { qos } : { qos, packetId }),
       payload: new Uint8Array(1024),
-      qos,
       retain: false,
       dup
     }
@@ -2661,9 +2661,8 @@ describe("MqttWire inbound publishes across concurrent receive() calls", () => {
     return {
       type: PacketType.PUBLISH,
       topic: "t",
-      packetId,
+      ...(qos === 0 ? { qos } : { qos, packetId }),
       payload: new Uint8Array([1]),
-      qos,
       retain: false,
       dup
     }
@@ -4733,5 +4732,26 @@ describe("MqttWire refused publishes on MQTT 3.1.1", () => {
     ])
     expect(wire.isConnected).toBe(true)
     expect(onError).not.toHaveBeenCalled()
+  })
+})
+
+describe("MqttWire refuses packets a server must not send", () => {
+  it("keeps the session when disconnect() is given a session expiry interval [MQTT-3.14.2-2]", async () => {
+    const { wire, onSend } = createWire()
+    await receivePacket(wire, {
+      type: PacketType.CONNECT,
+      protocolVersion: "5.0",
+      clientId: "c",
+      cleanStart: true,
+      keepAlive: 0
+    })
+    onSend.mockClear()
+
+    await expect(wire.disconnect(0x00, { sessionExpiryInterval: 1 })).rejects.toThrow(EncodeError)
+    expect(wire.isConnected).toBe(true)
+    expect(onSend).not.toHaveBeenCalled()
+
+    await wire.disconnect()
+    expect(wire.connectionState).toBe("disconnected")
   })
 })

@@ -6,6 +6,7 @@
  * @packageDocumentation
  */
 
+import { EncodeError } from "../codec/errors.js"
 import { BinaryWriter } from "../codec/writer.js"
 import { PacketType } from "../constants.js"
 import { PROTOCOL_LEVEL, type ProtocolVersion } from "../types.js"
@@ -44,6 +45,17 @@ import type {
 } from "./types.js"
 
 // -----------------------------------------------------------------------------
+// Validation
+// -----------------------------------------------------------------------------
+
+/** Throw an `INVALID_PACKET` error unless `valid`. */
+function requirePacket(valid: boolean, message: string, specRef: string): void {
+  if (!valid) {
+    throw new EncodeError("INVALID_PACKET", message, specRef)
+  }
+}
+
+// -----------------------------------------------------------------------------
 // Fixed Header Encoding
 // -----------------------------------------------------------------------------
 
@@ -78,6 +90,13 @@ function encodeConnect(packet: ConnectPacket, version: ProtocolVersion): Uint8Ar
   // Variable header
   const protocolName = "MQTT"
   const protocolLevel = PROTOCOL_LEVEL[version]
+
+  // 5.0 allows a password alone; 3.1.1 doesn't [MQTT-3.1.2-22]
+  requirePacket(
+    version === "5.0" || packet.password === undefined || packet.username !== undefined,
+    "mqtt 3.1.1 connect password requires a username",
+    "§3.1.2.9"
+  )
 
   // Connect flags
   let connectFlags = 0
@@ -193,6 +212,19 @@ function encodeConnack(packet: ConnackPacket, version: ProtocolVersion): Uint8Ar
   const writer = new BinaryWriter()
   const tempWriter = new BinaryWriter()
 
+  // A refusal never reports a session (5.0 [MQTT-3.2.2-6], 3.1.1 [MQTT-3.2.2-4])
+  requirePacket(
+    !packet.sessionPresent || packet.reasonCode === 0x00,
+    "connack session present must be 0 with a non-zero reason code",
+    "§3.2.2.1"
+  )
+  const maximumQoS: number | undefined = packet.properties?.maximumQoS
+  requirePacket(
+    maximumQoS === undefined || maximumQoS === 0 || maximumQoS === 1,
+    "connack maximum qos must be 0 or 1; omit it to allow qos 2",
+    "§3.2.2.3.4"
+  )
+
   // Connect acknowledge flags
   tempWriter.writeUint8(packet.sessionPresent ? 0x01 : 0x00)
   // Reason code
@@ -247,8 +279,14 @@ function encodePublish(packet: PublishPacket, version: ProtocolVersion): Uint8Ar
   tempWriter.writeMqttString(packet.topic)
 
   // Packet identifier (QoS > 0 only)
-  if (packet.qos > 0 && packet.packetId !== undefined) {
-    tempWriter.writeUint16(packet.packetId)
+  if (packet.qos > 0) {
+    const packetId = packet.packetId ?? 0
+    requirePacket(
+      packetId !== 0,
+      `publish with qos ${String(packet.qos)} requires a non-zero packet identifier`,
+      "§2.2.1"
+    )
+    tempWriter.writeUint16(packetId)
   }
 
   // Properties (5.0 only)
@@ -365,6 +403,12 @@ function encodeSubscribe(packet: SubscribePacket, version: ProtocolVersion): Uin
   const writer = new BinaryWriter()
   const tempWriter = new BinaryWriter()
 
+  requirePacket(
+    packet.subscriptions.length > 0,
+    "subscribe must have at least one subscription",
+    "§3.8.3"
+  )
+
   // SUBSCRIBE has fixed header flags of 0x02
   const flags = 0x02
 
@@ -464,6 +508,12 @@ function encodeUnsubscribe(packet: UnsubscribePacket, version: ProtocolVersion):
   const writer = new BinaryWriter()
   const tempWriter = new BinaryWriter()
 
+  requirePacket(
+    packet.topicFilters.length > 0,
+    "unsubscribe must have at least one topic filter",
+    "§3.10.3"
+  )
+
   // UNSUBSCRIBE has fixed header flags of 0x02
   const flags = 0x02
 
@@ -519,11 +569,15 @@ function encodeUnsuback(packet: UnsubackPacket, version: ProtocolVersion): Uint8
       encodeEmptyProperties(tempWriter)
     }
 
-    // Reason codes (5.0 only)
-    if (packet.reasonCodes) {
-      for (const code of packet.reasonCodes) {
-        tempWriter.writeUint8(code)
-      }
+    // Reason codes (5.0 only), one per topic filter in the UNSUBSCRIBE
+    const reasonCodes = packet.reasonCodes ?? []
+    requirePacket(
+      reasonCodes.length > 0,
+      "mqtt 5.0 unsuback must have at least one reason code",
+      "§3.11.3"
+    )
+    for (const code of reasonCodes) {
+      tempWriter.writeUint8(code)
     }
   }
 
@@ -572,13 +626,24 @@ function encodePingresp(_packet: PingrespPacket): Uint8Array {
  *
  * @see MQTT 5.0 §3.14
  */
-function encodeDisconnect(packet: DisconnectPacket, version: ProtocolVersion): Uint8Array {
+function encodeDisconnect(
+  packet: DisconnectPacket,
+  version: ProtocolVersion,
+  sender: EncodeOptions["sender"]
+): Uint8Array {
   const writer = new BinaryWriter()
 
   if (version === "3.1.1") {
     // 3.1.1 DISCONNECT is fixed: 0xE0 0x00
     return new Uint8Array([0xe0, 0x00])
   }
+
+  // [MQTT-3.14.2-2]
+  requirePacket(
+    sender !== "server" || packet.properties?.sessionExpiryInterval === undefined,
+    "a server must not send a session expiry interval in disconnect",
+    "§3.14.2.2.2"
+  )
 
   // 5.0 DISCONNECT
   const tempWriter = new BinaryWriter()
@@ -622,7 +687,9 @@ function encodeDisconnect(packet: DisconnectPacket, version: ProtocolVersion): U
  *
  * @see MQTT 5.0 §3.15
  */
-function encodeAuth(packet: AuthPacket): Uint8Array {
+function encodeAuth(packet: AuthPacket, version: ProtocolVersion): Uint8Array {
+  requirePacket(version === "5.0", "auth packet only valid for mqtt 5.0", "§3.15")
+
   const writer = new BinaryWriter()
   const tempWriter = new BinaryWriter()
 
@@ -662,11 +729,26 @@ function encodeAuth(packet: AuthPacket): Uint8Array {
 // -----------------------------------------------------------------------------
 
 /**
+ * Options for `encodePacket`.
+ */
+export type EncodeOptions = {
+  /**
+   * Which side sends the packet. A rule that binds only one side is checked
+   * only when this names it: a server must not put a Session Expiry Interval
+   * in DISCONNECT [MQTT-3.14.2-2]. `MqttWire` always encodes as the server.
+   */
+  readonly sender?: "client" | "server"
+}
+
+/**
  * Encode an MQTT packet to binary format.
  *
  * @param packet - The packet to encode
  * @param version - Protocol version (default: "5.0")
+ * @param options - Who sends the packet, for the rules that bind one side
  * @returns Encoded packet bytes
+ * @throws {EncodeError} when the packet is one the specification forbids sending, such as a
+ *   QoS 1 or 2 PUBLISH with no packet identifier or an empty SUBSCRIBE
  *
  * @example
  * ```ts
@@ -680,7 +762,11 @@ function encodeAuth(packet: AuthPacket): Uint8Array {
  * const bytes = encodePacket(packet, "5.0")
  * ```
  */
-export function encodePacket(packet: MqttPacket, version: ProtocolVersion = "5.0"): Uint8Array {
+export function encodePacket(
+  packet: MqttPacket,
+  version: ProtocolVersion = "5.0",
+  options: EncodeOptions = {}
+): Uint8Array {
   switch (packet.type) {
     case PacketType.CONNECT:
       return encodeConnect(packet, version)
@@ -709,8 +795,8 @@ export function encodePacket(packet: MqttPacket, version: ProtocolVersion = "5.0
     case PacketType.PINGRESP:
       return encodePingresp(packet)
     case PacketType.DISCONNECT:
-      return encodeDisconnect(packet, version)
+      return encodeDisconnect(packet, version, options.sender)
     case PacketType.AUTH:
-      return encodeAuth(packet)
+      return encodeAuth(packet, version)
   }
 }
