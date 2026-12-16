@@ -26,7 +26,7 @@ import {
   arbTruncate,
   arbWithChunkSplits,
   splitAtPositions
-} from "../../../testing/index.js"
+} from "../../../testing/generators.js"
 import { validateTopicFilter, validateTopicName } from "../../../topic.js"
 
 /** Whether `str` holds a surrogate that isn't half of a pair, so it has no UTF-8 encoding. */

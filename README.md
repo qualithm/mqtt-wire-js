@@ -562,6 +562,26 @@ if (result.ok) {
 }
 ```
 
+### Test code that uses MQTT Wire
+
+`@qualithm/mqtt-wire/testing` has packet builders, fixtures and a `TestHarness`, and needs nothing
+else installed:
+
+```typescript
+import { createTestHarness } from "@qualithm/mqtt-wire/testing"
+```
+
+The [fast-check](https://fast-check.dev/) generators have their own entry point. `fast-check` is an
+optional peer dependency, so install it to use them:
+
+```bash
+npm install --save-dev fast-check
+```
+
+```typescript
+import { arbMqttPacketFor } from "@qualithm/mqtt-wire/testing/generators"
+```
+
 ## API Reference
 
 Full API documentation is generated with [TypeDoc](https://typedoc.org/):
