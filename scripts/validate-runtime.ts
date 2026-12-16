@@ -1,21 +1,34 @@
 #!/usr/bin/env bun
 /**
- * Cross-runtime validation script.
+ * Checks the package as its consumers get it.
  *
- * Tests that the library can be imported and used correctly across
- * different JavaScript runtimes (Bun, Node.js, Deno).
+ * Packs the build, installs the tarball into an empty project, and imports
+ * every `exports` entry by package name under Bun, Node.js and Deno, then
+ * type-checks those imports. So a wrong `exports` path, a file left out of
+ * `files`, an undeclared dependency or a broken declaration file fails here
+ * rather than on npm.
  *
- * Run with: bun run scripts/validate-runtime.ts
+ * Run with: bun run build && bun run validate:runtime
  */
 
 import { spawn } from "node:child_process"
-import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
+/** Entries that need an optional peer dependency; every other one must load without any. */
+const NEEDS_OPTIONAL_PEERS = new Set(["./testing/generators"])
+
+type Manifest = {
+  name: string
+  exports: Record<string, unknown>
+  peerDependencies?: Record<string, string>
+  peerDependenciesMeta?: Record<string, { optional?: boolean }>
+}
+
 // ── Test Code ─────────────────────────────────────────────────────────
 
-function getTestCode(importPath: string): string {
+function getBehaviourTest(packageName: string): string {
   return `
 import {
   // Core types and utilities
@@ -57,7 +70,7 @@ import {
   PacketIdAllocator,
   QoSFlowTracker,
   TopicAliasManager,
-} from "${importPath}";
+} from "${packageName}";
 
 // Verify exports exist
 const checks = [
@@ -211,167 +224,160 @@ process.exit(failed > 0 ? 1 : 0);
 `.trim()
 }
 
-// ── Runtime Detection ─────────────────────────────────────────────────
-
-type RuntimeInfo = {
-  name: string
-  command: string
-  args: string[]
-  available: boolean
-  version?: string
+/** Imports each specifier at runtime. */
+function getImportTest(specifiers: string[]): string {
+  return specifiers
+    .map((specifier) => JSON.stringify(specifier))
+    .map((from) => `await import(${from})\nconsole.log("imported", ${from})\n`)
+    .join("")
 }
 
-async function checkRuntime(
-  name: string,
-  command: string,
-  versionArg: string
-): Promise<RuntimeInfo> {
-  return new Promise((resolve) => {
-    const proc = spawn(command, [versionArg], { stdio: ["ignore", "pipe", "ignore"] })
-    let version = ""
-
-    proc.stdout.on("data", (data: Buffer) => {
-      version += data.toString()
-    })
-
-    proc.on("error", () => {
-      resolve({ name, command, args: [], available: false })
-    })
-
-    proc.on("close", (code) => {
-      resolve({
-        name,
-        command,
-        args: [],
-        available: code === 0,
-        version: version.trim().split("\n")[0]
-      })
-    })
-  })
+/** Imports each specifier's types. */
+function getTypeTest(specifiers: string[]): string {
+  return specifiers
+    .map((specifier, i) => `import * as entry${String(i)} from ${JSON.stringify(specifier)}\n`)
+    .concat(specifiers.map((_, i) => `void entry${String(i)}\n`))
+    .join("")
 }
 
-// ── Test Runner ───────────────────────────────────────────────────────
+// ── Commands ──────────────────────────────────────────────────────────
 
-async function runTest(
-  runtime: RuntimeInfo,
-  testFile: string,
-  testDir: string,
-  importMapPath: string
-): Promise<{ success: boolean; output: string }> {
+type CommandResult = { success: boolean; output: string }
+
+async function run(command: string, args: string[], cwd: string): Promise<CommandResult> {
   return new Promise((resolve) => {
-    let args = [...runtime.args]
-    // Add import map for Deno
-    if (runtime.name === "Deno") {
-      args = ["run", "--allow-read", "--allow-env", "--allow-net", `--import-map=${importMapPath}`]
-    }
-    args.push(testFile)
-
-    const proc = spawn(runtime.command, args, { cwd: testDir, stdio: ["ignore", "pipe", "pipe"] })
+    const proc = spawn(command, args, { cwd, stdio: ["ignore", "pipe", "pipe"] })
     let output = ""
-
-    proc.stdout.on("data", (data: Buffer) => {
+    const collect = (data: Buffer): void => {
       output += data.toString()
-    })
-    proc.stderr.on("data", (data: Buffer) => {
-      output += data.toString()
-    })
-
+    }
+    proc.stdout.on("data", collect)
+    proc.stderr.on("data", collect)
     proc.on("error", (error) => {
       resolve({ success: false, output: error.message })
     })
-
     proc.on("close", (code) => {
       resolve({ success: code === 0, output: output.trim() })
     })
   })
 }
 
+async function mustRun(command: string, args: string[], cwd: string): Promise<string> {
+  const { success, output } = await run(command, args, cwd)
+  if (!success) {
+    throw new Error(`${command} ${args.join(" ")} failed:\n${output}`)
+  }
+  return output
+}
+
+// ── Runtimes ──────────────────────────────────────────────────────────
+
+type Runtime = { name: string; command: string; args: string[] }
+
+const RUNTIMES: Runtime[] = [
+  { name: "Bun", command: "bun", args: ["run"] },
+  { name: "Node.js", command: "node", args: [] },
+  {
+    name: "Deno",
+    command: "deno",
+    args: ["run", "--allow-read", "--allow-env", "--allow-net", "--node-modules-dir=manual"]
+  }
+]
+
+/** The runtimes installed here. CI must have them all. */
+async function findRuntimes(cwd: string): Promise<Runtime[]> {
+  const found: Runtime[] = []
+  console.log("Runtimes:")
+  for (const runtime of RUNTIMES) {
+    const { success, output } = await run(runtime.command, ["--version"], cwd)
+    console.log(`  ${runtime.name}: ${success ? output.split("\n")[0] : "not found"}`)
+    if (success) {
+      found.push(runtime)
+    }
+  }
+  console.log()
+  if (found.length === 0 || (process.env.CI !== undefined && found.length < RUNTIMES.length)) {
+    throw new Error("a runtime to test under is missing")
+  }
+  return found
+}
+
 // ── Main ──────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
-  console.log("Cross-Runtime Validation")
-  console.log("========================\n")
+  const root = join(import.meta.dirname, "..")
+  const manifest = JSON.parse(await readFile(join(root, "package.json"), "utf8")) as Manifest
+  const specifier = (entry: string): string => manifest.name + entry.slice(1)
+  const entries = Object.keys(manifest.exports)
+  const standalone = entries.filter((entry) => !NEEDS_OPTIONAL_PEERS.has(entry)).map(specifier)
+  const withPeers = entries.filter((entry) => NEEDS_OPTIONAL_PEERS.has(entry)).map(specifier)
+  const optionalPeers = Object.entries(manifest.peerDependencies ?? {})
+    .filter(([name]) => manifest.peerDependenciesMeta?.[name]?.optional === true)
+    .map(([name, range]) => `${name}@${range}`)
 
-  // Check available runtimes
-  const runtimes: RuntimeInfo[] = await Promise.all([
-    checkRuntime("Bun", "bun", "--version").then((r) => ({ ...r, args: ["run"] })),
-    checkRuntime("Node.js", "node", "--version").then((r) => ({
-      ...r,
-      args: ["--experimental-vm-modules"]
-    })),
-    checkRuntime("Deno", "deno", "--version").then((r) => ({
-      ...r,
-      args: ["run", "--allow-read", "--allow-env", "--allow-net", "--node-modules-dir=auto"]
-    }))
-  ])
-
-  console.log("Available runtimes:")
-  for (const runtime of runtimes) {
-    const status = runtime.available ? `✓ ${runtime.version ?? "unknown"}` : "✗ not found"
-    console.log(`  ${runtime.name}: ${status}`)
-  }
-  console.log()
-
-  const available = runtimes.filter((r) => r.available)
-  if (available.length === 0) {
-    console.error("No runtimes available for testing")
-    process.exit(1)
+  let failed = 0
+  const check = async (name: string, command: string, args: string[]): Promise<void> => {
+    const { success, output } = await run(command, args, project)
+    console.log(`${success ? "PASS" : "FAIL"} ${name}`)
+    if (!success) {
+      console.log(output)
+      failed++
+    }
   }
 
-  // Create temporary test directory
-  const tmpDir = await mkdtemp(join(tmpdir(), "mqtt-wire-test-"))
-  const distPath = join(process.cwd(), "dist", "index.js")
-
+  const project = await mkdtemp(join(tmpdir(), "mqtt-wire-test-"))
   try {
-    // Write test file that imports directly from dist using absolute path
-    const testFile = join(tmpDir, "test.mjs")
-    await writeFile(testFile, getTestCode(distPath))
+    const runtimes = await findRuntimes(project)
 
-    // Create import map for Deno (no external dependencies needed)
-    const importMapPath = join(tmpDir, "import_map.json")
-    await writeFile(
-      importMapPath,
-      JSON.stringify({
-        imports: {}
-      })
+    const packed = await mustRun(
+      "npm",
+      ["pack", "--silent", "--ignore-scripts", "--pack-destination", project],
+      root
     )
+    const install = ["install", "--no-audit", "--no-fund"]
+    await writeFile(join(project, "package.json"), JSON.stringify({ private: true }))
+    await mustRun("npm", [...install, `./${packed}`], project)
 
-    // Run tests
-    console.log("Running validation tests:")
-    console.log("-".repeat(40))
+    await writeFile(join(project, "behaviour.mjs"), getBehaviourTest(manifest.name))
+    await writeFile(join(project, "standalone.mjs"), getImportTest(standalone))
+    await writeFile(join(project, "with-peers.mjs"), getImportTest(withPeers))
+    await writeFile(join(project, "standalone.mts"), getTypeTest(standalone))
+    await writeFile(join(project, "with-peers.mts"), getTypeTest(withPeers))
 
-    let passed = 0
-    let failed = 0
-
-    for (const runtime of available) {
-      process.stdout.write(`${runtime.name}: `)
-      const result = await runTest(runtime, testFile, tmpDir, importMapPath)
-
-      if (result.success) {
-        console.log("✓ PASS")
-        passed++
-      } else {
-        console.log("✗ FAIL")
-        console.log(`  Output: ${result.output}`)
-        failed++
+    const checkImports = async (file: string): Promise<void> => {
+      for (const { name, command, args } of runtimes) {
+        await check(`${name}: ${file}.mjs`, command, [...args, `${file}.mjs`])
+      }
+      const tsc = join(root, "node_modules", ".bin", "tsc")
+      for (const [resolution, module] of [
+        ["node16", "node16"],
+        ["bundler", "esnext"]
+      ]) {
+        await check(`TypeScript (${resolution}): ${file}.mts`, tsc, [
+          ...["--noEmit", "--strict", "--target", "es2023", "--lib", "es2023,dom"],
+          ...["--module", module, "--moduleResolution", resolution, `${file}.mts`]
+        ])
       }
     }
 
-    console.log("-".repeat(40))
-    console.log()
-    console.log(`Results: ${String(passed)} passed, ${String(failed)} failed`)
-    console.log()
-
-    if (failed > 0) {
-      process.exit(1)
+    for (const { name, command, args } of runtimes) {
+      await check(`${name}: behaviour.mjs`, command, [...args, "behaviour.mjs"])
+    }
+    await checkImports("standalone")
+    if (withPeers.length > 0) {
+      await mustRun("npm", [...install, ...optionalPeers], project)
+      await checkImports("with-peers")
     }
   } finally {
-    // Cleanup
-    await rm(tmpDir, { recursive: true, force: true })
+    await rm(project, { recursive: true, force: true })
+  }
+
+  if (failed > 0) {
+    throw new Error(`${String(failed)} checks failed`)
   }
 }
 
 main().catch((error: unknown) => {
-  console.error("Validation failed:", error)
+  console.error("Validation failed:", error instanceof Error ? error.message : error)
   process.exit(1)
 })
