@@ -1,7 +1,10 @@
 import fc from "fast-check"
 import { describe, expect, it } from "vitest"
 
+import { isValidMqttString, utf8ByteLength } from "../../../codec/utf8.js"
 import { PacketType } from "../../../constants.js"
+import { decodePacket } from "../../../packets/decode.js"
+import { encodePacket } from "../../../packets/encode.js"
 import {
   arbBinary,
   arbChunkSplits,
@@ -19,12 +22,32 @@ import {
   arbPublishPacket,
   arbQoS,
   arbTopicFilter,
+  arbTopicName,
   arbTruncate,
   arbWithChunkSplits,
   splitAtPositions
 } from "../../../testing/index.js"
+import { validateTopicFilter, validateTopicName } from "../../../topic.js"
+
+/** Whether `str` holds a surrogate that isn't half of a pair, so it has no UTF-8 encoding. */
+function hasLoneSurrogate(str: string): boolean {
+  return /[\ud800-\udfff]/u.test(str)
+}
 
 describe("testing/generators", () => {
+  it("the module example holds", () => {
+    fc.assert(
+      fc.property(arbPublishPacket, (packet) => {
+        const decoded = decodePacket(encodePacket(packet, "5.0"), "5.0")
+        expect(decoded.ok && decoded.value.packet).toMatchObject({
+          topic: packet.topic,
+          qos: packet.qos,
+          payload: packet.payload
+        })
+      })
+    )
+  })
+
   describe("primitive arbitraries", () => {
     it("arbQoS produces 0, 1, or 2", () => {
       fc.assert(
@@ -56,8 +79,30 @@ describe("testing/generators", () => {
     it("arbMqttString produces valid strings", () => {
       fc.assert(
         fc.property(arbMqttString, (str) => {
-          expect(typeof str).toBe("string")
-          expect(str.length).toBeLessThanOrEqual(65535)
+          expect(isValidMqttString(str)).toBe(true)
+          expect(hasLoneSurrogate(str)).toBe(false)
+          expect(utf8ByteLength(str)).toBeLessThanOrEqual(65535)
+        })
+      )
+    })
+
+    it.each([
+      ["arbMqttString", arbMqttString],
+      ["arbTopicName", arbTopicName],
+      ["arbTopicFilter", arbTopicFilter]
+    ])("%s produces multi-byte characters, surrogate pairs and U+FEFF", (_name, arbitrary) => {
+      const characters = fc.sample(arbitrary, { numRuns: 500, seed: 1 }).join("")
+      expect(characters).toMatch(/[\u00a0-\u07ff]/)
+      expect(characters).toMatch(/[\u0800-\ud7ff]/)
+      expect(characters).toMatch(/[\ud800-\udbff][\udc00-\udfff]/)
+      expect(characters).toContain("\ufeff")
+    })
+
+    it("arbTopicName and arbTopicFilter produce valid topics", () => {
+      fc.assert(
+        fc.property(arbTopicName, arbTopicFilter, (name, filter) => {
+          expect(validateTopicName(name).ok).toBe(true)
+          expect(validateTopicFilter(filter).ok).toBe(true)
         })
       )
     })
