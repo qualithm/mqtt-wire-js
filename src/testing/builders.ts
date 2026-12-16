@@ -49,6 +49,13 @@ import type {
   WillMessage,
   WillProperties
 } from "../packets/types.js"
+import type {
+  AuthReasonCode,
+  ConnackReasonCode,
+  DisconnectReasonCode,
+  SubackReasonCode,
+  UnsubackReasonCode
+} from "../reason-codes.js"
 import type { ProtocolVersion, QoS, ReasonCode } from "../types.js"
 
 // -----------------------------------------------------------------------------
@@ -274,7 +281,7 @@ export class WillBuilder {
  */
 export class ConnackBuilder {
   private _sessionPresent = false
-  private _reasonCode: ReasonCode = 0x00
+  private _reasonCode: ConnackReasonCode = 0x00
   private _properties?: ConnackProperties
 
   /** Set session present flag */
@@ -284,7 +291,7 @@ export class ConnackBuilder {
   }
 
   /** Set reason code */
-  reasonCode(code: ReasonCode): this {
+  reasonCode(code: ConnackReasonCode): this {
     this._reasonCode = code
     return this
   }
@@ -506,10 +513,10 @@ export class PublishBuilder {
 /**
  * Base builder for acknowledgement packets.
  */
-class PubAckBaseBuilder<T extends { type: number; packetId: number }> {
+class PubAckBaseBuilder<T extends { type: number; packetId: number; reasonCode?: ReasonCode }> {
   protected readonly packetType: number
   protected readonly id: number
-  protected code?: ReasonCode
+  protected code?: T["reasonCode"]
   protected props?: PubAckProperties
 
   constructor(type: number, packetId: number) {
@@ -518,7 +525,7 @@ class PubAckBaseBuilder<T extends { type: number; packetId: number }> {
   }
 
   /** Set reason code */
-  reasonCode(code: ReasonCode): this {
+  reasonCode(code: NonNullable<T["reasonCode"]>): this {
     this.code = code
     return this
   }
@@ -707,7 +714,7 @@ export class SubscribeBuilder {
  */
 export class SubackBuilder {
   private readonly _packetId: number
-  private readonly _reasonCodes: ReasonCode[] = []
+  private readonly _reasonCodes: SubackReasonCode[] = []
   private _properties?: SubackProperties
 
   constructor(packetId: number) {
@@ -715,7 +722,7 @@ export class SubackBuilder {
   }
 
   /** Add reason code */
-  reasonCode(code: ReasonCode): this {
+  reasonCode(code: SubackReasonCode): this {
     this._reasonCodes.push(code)
     return this
   }
@@ -829,7 +836,7 @@ export class UnsubscribeBuilder {
  */
 export class UnsubackBuilder {
   private readonly _packetId: number
-  private _reasonCodes?: ReasonCode[]
+  private _reasonCodes?: UnsubackReasonCode[]
   private _properties?: UnsubackProperties
 
   constructor(packetId: number) {
@@ -837,7 +844,7 @@ export class UnsubackBuilder {
   }
 
   /** Add reason code */
-  reasonCode(code: ReasonCode): this {
+  reasonCode(code: UnsubackReasonCode): this {
     this._reasonCodes = this._reasonCodes ?? []
     this._reasonCodes.push(code)
     return this
@@ -911,11 +918,11 @@ export function pingresp(): PingrespPacket {
  * Builder for DISCONNECT packets.
  */
 export class DisconnectBuilder {
-  private _reasonCode?: ReasonCode
+  private _reasonCode?: DisconnectReasonCode
   private _properties?: DisconnectProperties
 
   /** Set reason code */
-  reasonCode(code: ReasonCode): this {
+  reasonCode(code: DisconnectReasonCode): this {
     this._reasonCode = code
     return this
   }
@@ -984,15 +991,15 @@ export class DisconnectBuilder {
  * Builder for AUTH packets (MQTT 5.0 only).
  */
 export class AuthBuilder {
-  private _reasonCode: ReasonCode
+  private _reasonCode: AuthReasonCode
   private _properties?: AuthProperties
 
-  constructor(reasonCode: ReasonCode = 0x00) {
+  constructor(reasonCode: AuthReasonCode = 0x00) {
     this._reasonCode = reasonCode
   }
 
   /** Set reason code */
-  reasonCode(code: ReasonCode): this {
+  reasonCode(code: AuthReasonCode): this {
     this._reasonCode = code
     return this
   }
@@ -1219,6 +1226,6 @@ export function disconnect(): DisconnectBuilder {
  * const packet = auth().continueAuth().method("SCRAM-SHA-256").build()
  * ```
  */
-export function auth(reasonCode?: ReasonCode): AuthBuilder {
+export function auth(reasonCode?: AuthReasonCode): AuthBuilder {
   return new AuthBuilder(reasonCode)
 }

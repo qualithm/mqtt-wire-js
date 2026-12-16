@@ -131,6 +131,11 @@ and the field's name, instead of wrapping to another value. Pass `{ sender: "ser
 argument to check the rules that bind only a server too: no Session Expiry Interval in DISCONNECT.
 `MqttWire` always does.
 
+Each packet type carries only the reason codes its table in the specification lists. The packet
+types name them (`PubackReasonCode`, `DisconnectReasonCode` and so on), and both `encodePacket` and
+`decodePacket` refuse any other. `ReasonCode` holds every code by name, such as
+`ReasonCode.NOT_AUTHORIZED`.
+
 ```ts
 import { encodePacket, PacketType } from "@qualithm/mqtt-wire"
 

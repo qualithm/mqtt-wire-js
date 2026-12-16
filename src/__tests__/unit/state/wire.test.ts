@@ -15,6 +15,8 @@ import type {
   UnsubackPacket,
   UnsubscribePacket
 } from "../../../packets/types.js"
+import type { ConnackReasonCode, PubackReasonCode } from "../../../reason-codes.js"
+import type { PacketIdAllocator } from "../../../state/packet-id.js"
 import type { QoSFlowTracker } from "../../../state/qos-flow.js"
 import {
   DEFAULT_WIRE_OPTIONS,
@@ -229,7 +231,7 @@ describe("MqttWire (Server-Side)", () => {
             (): ConnackPacket => ({
               type: PacketType.CONNACK,
               sessionPresent: false,
-              reasonCode: code as ReasonCode
+              reasonCode: code as ConnackReasonCode
             })
           )
           const { wire, sentPackets } = createWire({ onConnect, onDisconnect, onPublish })
@@ -237,7 +239,7 @@ describe("MqttWire (Server-Side)", () => {
         }
 
         it.each([0x01, 0x02, 0x03, 0x04, 0x05])(
-          "closes the connection after a CONNACK of 0x%s",
+          "refuses the client when onConnect answers with 0x%s, which CONNACK doesn't define",
           async (code) => {
             vi.useFakeTimers()
             try {
@@ -245,14 +247,15 @@ describe("MqttWire (Server-Side)", () => {
 
               await connectClient(wire, { protocolVersion: version, keepAlive: 1 })
 
-              expect(sentPackets).toHaveLength(1) // the refusing CONNACK
+              // 0x80, which 3.1.1 carries as return code 3
+              expect(sentPackets.map((bytes) => [...bytes])).toEqual([
+                version === "5.0" ? [0x20, 0x03, 0x00, 0x80, 0x00] : [0x20, 0x02, 0x00, 0x03]
+              ])
               expect(wire.connectionState).toBe("disconnected")
               expect(wire.isConnected).toBe(false)
               expect(vi.getTimerCount()).toBe(0) // keepalive never started
               expect(onDisconnect).toHaveBeenCalledTimes(1)
-              const error = onDisconnect.mock.calls[0]?.[1] as unknown
-              expect(error).toBeInstanceOf(ProtocolError)
-              expect((error as ProtocolError).reasonCode).toBe(code)
+              expect(onDisconnect.mock.calls[0]?.[1]).toBeInstanceOf(EncodeError)
             } finally {
               vi.useRealTimers()
             }
@@ -2674,7 +2677,7 @@ describe("MqttWire inbound publishes across concurrent receive() calls", () => {
   }
 
   /** An onPublish hook that stays pending until released, and whose answer is set per test. */
-  function heldHook(outcome?: { reasonCode: ReasonCode } | Error): {
+  function heldHook(outcome?: { reasonCode: PubackReasonCode } | Error): {
     onPublish: Mock<OnPublishHook>
     release: () => void
   } {
@@ -5005,5 +5008,71 @@ describe.each(["3.1.1", "5.0"] as const)("MqttWire refuses forbidden fields on %
     expect(sentPackets.map((bytes) => [...bytes])).toEqual(
       version === "5.0" ? [[0xe0, 0x01, reasonCode]] : []
     )
+  })
+})
+
+describe("MqttWire reason codes outside the packet's table", () => {
+  it.each([0x05, 0x12])(
+    "ends the session for a PUBREC with 0x%s and sends no PUBREL",
+    async (code) => {
+      const onError = vi.fn()
+      const { wire, sentPackets } = createWire({ onError })
+      await connectClient(wire)
+      const packetId = await wire.publish("t", new Uint8Array([1]), { qos: 2 })
+      sentPackets.length = 0
+
+      await wire.receive(new Uint8Array([0x50, 0x03, 0x00, packetId ?? 0, code]))
+
+      expect(onError).toHaveBeenCalledWith(expect.objectContaining({ reasonCode: 0x81 }))
+      expect(sentPackets.map((bytes) => [...bytes])).toEqual([[0xe0, 0x01, 0x81]])
+    }
+  )
+
+  it("ends the session when onPublish answers with a code PUBACK can't carry", async () => {
+    const onError = vi.fn()
+    const { wire, sentPackets } = createWire(
+      { onError, onPublish: () => ({ reasonCode: 0x8f as PubackReasonCode }) },
+      { pubackAfterDelivery: true }
+    )
+    await connectClient(wire)
+    sentPackets.length = 0
+
+    await receivePacket(wire, {
+      type: PacketType.PUBLISH,
+      topic: "t",
+      qos: 1,
+      packetId: 1,
+      retain: false,
+      dup: false,
+      payload: new Uint8Array()
+    })
+
+    expect(onError).toHaveBeenCalledWith(expect.any(EncodeError))
+    expect(sentPackets.map((bytes) => [...bytes])).toEqual([[0xe0, 0x01, 0x80]])
+  })
+
+  it("refuses with 0x80 when onConnect throws a code CONNACK can't carry", async () => {
+    const { wire, sentPackets } = createWire({
+      onConnect: () => {
+        throw new ProtocolError("taken over", 0x8e)
+      }
+    })
+    await connectClient(wire)
+    expect(sentPackets.map((bytes) => [...bytes])).toEqual([[0x20, 0x03, 0x00, 0x80, 0x00]])
+  })
+
+  it("frees the packet ID of a QoS 2 publish the client refuses in PUBREC", async () => {
+    const { wire } = createWire()
+    await connectClient(wire)
+    const packetId = await wire.publish("t", new Uint8Array([1]), { qos: 2 })
+    const { packetIds } = wire as unknown as { packetIds: PacketIdAllocator }
+    expect(packetIds.isInUse(packetId ?? 0)).toBe(true)
+
+    await receivePacket(wire, {
+      type: PacketType.PUBREC,
+      packetId: packetId ?? 0,
+      reasonCode: 0x97
+    })
+    expect(packetIds.isInUse(packetId ?? 0)).toBe(false)
   })
 })

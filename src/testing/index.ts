@@ -46,6 +46,7 @@ export {
   arbAuthPacket,
   // Properties
   arbAuthProperties,
+  arbAuthReasonCode,
   // Primitives
   arbBinary,
   // Chunk splitting
@@ -53,12 +54,14 @@ export {
   arbClientId,
   arbConnackPacket,
   arbConnackProperties,
+  arbConnackReasonCode,
   arbConnectPacket,
   arbConnectProperties,
   // Mutations
   arbDeleteBytes,
   arbDisconnectPacket,
   arbDisconnectProperties,
+  arbDisconnectReasonCode,
   arbInsertBytes,
   arbMqttPacket,
   arbMqttString,
@@ -71,6 +74,7 @@ export {
   arbProtocolVersion,
   arbPubackPacket,
   arbPubAckProperties,
+  arbPubackReasonCode,
   arbPubcompPacket,
   arbPublishPacket,
   arbPublishProperties,
@@ -78,11 +82,13 @@ export {
   arbPublishQoS12Packet,
   arbPubrecPacket,
   arbPubrelPacket,
+  arbPubrelReasonCode,
   arbQoS,
   arbReasonCode,
   arbSmallBinary,
   arbSubackPacket,
   arbSubackProperties,
+  arbSubackReasonCode,
   arbSubscribePacket,
   arbSubscribeProperties,
   // Subscription
@@ -94,6 +100,7 @@ export {
   arbTruncate,
   arbUnsubackPacket,
   arbUnsubackProperties,
+  arbUnsubackReasonCode,
   arbUnsubscribePacket,
   arbUnsubscribeProperties,
   arbUserProperties,

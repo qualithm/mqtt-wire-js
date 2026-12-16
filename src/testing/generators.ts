@@ -54,7 +54,24 @@ import type {
   WillMessage,
   WillProperties
 } from "../packets/types.js"
-import type { ProtocolVersion, QoS, ReasonCode } from "../types.js"
+import {
+  AUTH_REASON_CODES,
+  type AuthReasonCode,
+  CONNACK_REASON_CODES,
+  type ConnackReasonCode,
+  DISCONNECT_REASON_CODES,
+  type DisconnectReasonCode,
+  PUBACK_REASON_CODES,
+  type PubackReasonCode,
+  PUBREL_REASON_CODES,
+  type PubrelReasonCode,
+  ReasonCode,
+  SUBACK_REASON_CODES,
+  type SubackReasonCode,
+  UNSUBACK_REASON_CODES,
+  type UnsubackReasonCode
+} from "../reason-codes.js"
+import type { ProtocolVersion, QoS } from "../types.js"
 
 // -----------------------------------------------------------------------------
 // Protocol Primitives
@@ -85,29 +102,57 @@ export const arbSuccessReasonCode: fc.Arbitrary<ReasonCode> = fc.constantFrom(
 )
 
 /**
- * Arbitrary for common reason codes.
+ * Arbitrary for any defined reason code. Each packet type can carry only some
+ * of them; use its own arbitrary for a valid packet.
  */
-export const arbReasonCode: fc.Arbitrary<ReasonCode> = fc.constantFrom(
-  0x00, // Success
-  0x04, // Disconnect with will
-  0x10, // No matching subscribers
-  0x11, // No subscription existed
-  0x80, // Unspecified error
-  0x81, // Malformed packet
-  0x82, // Protocol error
-  0x83, // Implementation specific error
-  0x87, // Not authorized
-  0x8a, // Topic name invalid
-  0x8b, // Packet identifier in use
-  0x90, // Topic filter invalid
-  0x91, // Topic alias invalid
-  0x97, // Quota exceeded
-  0x99, // Payload format invalid
-  0x9a, // Retain not supported
-  0x9b, // QoS not supported
-  0x9d, // Shared subscription not supported
-  0x9e // Subscription identifier not supported
+export const arbReasonCode: fc.Arbitrary<ReasonCode> = fc.constantFrom(...Object.values(ReasonCode))
+
+/**
+ * Arbitrary for the reason codes CONNACK can carry.
+ */
+export const arbConnackReasonCode: fc.Arbitrary<ConnackReasonCode> = fc.constantFrom(
+  ...CONNACK_REASON_CODES
 )
+
+/**
+ * Arbitrary for the reason codes PUBACK and PUBREC can carry.
+ */
+export const arbPubackReasonCode: fc.Arbitrary<PubackReasonCode> = fc.constantFrom(
+  ...PUBACK_REASON_CODES
+)
+
+/**
+ * Arbitrary for the reason codes PUBREL and PUBCOMP can carry.
+ */
+export const arbPubrelReasonCode: fc.Arbitrary<PubrelReasonCode> = fc.constantFrom(
+  ...PUBREL_REASON_CODES
+)
+
+/**
+ * Arbitrary for the reason codes SUBACK can carry.
+ */
+export const arbSubackReasonCode: fc.Arbitrary<SubackReasonCode> = fc.constantFrom(
+  ...SUBACK_REASON_CODES
+)
+
+/**
+ * Arbitrary for the reason codes UNSUBACK can carry.
+ */
+export const arbUnsubackReasonCode: fc.Arbitrary<UnsubackReasonCode> = fc.constantFrom(
+  ...UNSUBACK_REASON_CODES
+)
+
+/**
+ * Arbitrary for the reason codes DISCONNECT can carry.
+ */
+export const arbDisconnectReasonCode: fc.Arbitrary<DisconnectReasonCode> = fc.constantFrom(
+  ...DISCONNECT_REASON_CODES
+)
+
+/**
+ * Arbitrary for the reason codes AUTH can carry.
+ */
+export const arbAuthReasonCode: fc.Arbitrary<AuthReasonCode> = fc.constantFrom(...AUTH_REASON_CODES)
 
 // -----------------------------------------------------------------------------
 // MQTT Strings
@@ -494,7 +539,7 @@ export const arbConnackPacket: fc.Arbitrary<ConnackPacket> = fc
     {
       type: fc.constant(PacketType.CONNACK as typeof PacketType.CONNACK),
       sessionPresent: fc.boolean(),
-      reasonCode: arbReasonCode,
+      reasonCode: arbConnackReasonCode,
       properties: arbConnackProperties
     },
     { requiredKeys: ["type", "sessionPresent", "reasonCode"] }
@@ -550,7 +595,7 @@ export const arbPubackPacket: fc.Arbitrary<PubackPacket> = fc.record(
   {
     type: fc.constant(PacketType.PUBACK as typeof PacketType.PUBACK),
     packetId: arbPacketId,
-    reasonCode: fc.option(arbReasonCode, { nil: undefined }),
+    reasonCode: fc.option(arbPubackReasonCode, { nil: undefined }),
     properties: arbPubAckProperties
   },
   { requiredKeys: ["type", "packetId"] }
@@ -563,7 +608,7 @@ export const arbPubrecPacket: fc.Arbitrary<PubrecPacket> = fc.record(
   {
     type: fc.constant(PacketType.PUBREC as typeof PacketType.PUBREC),
     packetId: arbPacketId,
-    reasonCode: fc.option(arbReasonCode, { nil: undefined }),
+    reasonCode: fc.option(arbPubackReasonCode, { nil: undefined }),
     properties: arbPubAckProperties
   },
   { requiredKeys: ["type", "packetId"] }
@@ -576,7 +621,7 @@ export const arbPubrelPacket: fc.Arbitrary<PubrelPacket> = fc.record(
   {
     type: fc.constant(PacketType.PUBREL as typeof PacketType.PUBREL),
     packetId: arbPacketId,
-    reasonCode: fc.option(arbReasonCode, { nil: undefined }),
+    reasonCode: fc.option(arbPubrelReasonCode, { nil: undefined }),
     properties: arbPubAckProperties
   },
   { requiredKeys: ["type", "packetId"] }
@@ -589,7 +634,7 @@ export const arbPubcompPacket: fc.Arbitrary<PubcompPacket> = fc.record(
   {
     type: fc.constant(PacketType.PUBCOMP as typeof PacketType.PUBCOMP),
     packetId: arbPacketId,
-    reasonCode: fc.option(arbReasonCode, { nil: undefined }),
+    reasonCode: fc.option(arbPubrelReasonCode, { nil: undefined }),
     properties: arbPubAckProperties
   },
   { requiredKeys: ["type", "packetId"] }
@@ -615,7 +660,7 @@ export const arbSubackPacket: fc.Arbitrary<SubackPacket> = fc.record(
   {
     type: fc.constant(PacketType.SUBACK as typeof PacketType.SUBACK),
     packetId: arbPacketId,
-    reasonCodes: fc.array(arbReasonCode, { minLength: 1, maxLength: 5 }),
+    reasonCodes: fc.array(arbSubackReasonCode, { minLength: 1, maxLength: 5 }),
     properties: arbSubackProperties
   },
   { requiredKeys: ["type", "packetId", "reasonCodes"] }
@@ -641,7 +686,7 @@ export const arbUnsubackPacket: fc.Arbitrary<UnsubackPacket> = fc.record(
   {
     type: fc.constant(PacketType.UNSUBACK as typeof PacketType.UNSUBACK),
     packetId: arbPacketId,
-    reasonCodes: fc.array(arbReasonCode, { minLength: 1, maxLength: 5 }),
+    reasonCodes: fc.array(arbUnsubackReasonCode, { minLength: 1, maxLength: 5 }),
     properties: arbUnsubackProperties
   },
   { requiredKeys: ["type", "packetId", "reasonCodes"] }
@@ -667,7 +712,7 @@ export const arbPingrespPacket: fc.Arbitrary<PingrespPacket> = fc.constant({
 export const arbDisconnectPacket: fc.Arbitrary<DisconnectPacket> = fc.record(
   {
     type: fc.constant(PacketType.DISCONNECT as typeof PacketType.DISCONNECT),
-    reasonCode: fc.option(arbReasonCode, { nil: undefined }),
+    reasonCode: fc.option(arbDisconnectReasonCode, { nil: undefined }),
     properties: arbDisconnectProperties
   },
   { requiredKeys: ["type"] }
@@ -679,7 +724,7 @@ export const arbDisconnectPacket: fc.Arbitrary<DisconnectPacket> = fc.record(
 export const arbAuthPacket: fc.Arbitrary<AuthPacket> = fc.record(
   {
     type: fc.constant(PacketType.AUTH as typeof PacketType.AUTH),
-    reasonCode: fc.constantFrom(0x00, 0x18, 0x19),
+    reasonCode: arbAuthReasonCode,
     properties: arbAuthProperties
   },
   { requiredKeys: ["type", "reasonCode"] }
