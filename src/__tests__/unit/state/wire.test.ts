@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vite
 
 import { EncodeError } from "../../../codec/errors.js"
 import { PacketType } from "../../../constants.js"
+import { MqttWireError } from "../../../errors.js"
 import { decodePacket } from "../../../packets/decode.js"
 import { encodePacket } from "../../../packets/encode.js"
 import type {
@@ -16,8 +17,9 @@ import type {
   UnsubscribePacket
 } from "../../../packets/types.js"
 import type { ConnackReasonCode, PubackReasonCode } from "../../../reason-codes.js"
-import type { PacketIdAllocator } from "../../../state/packet-id.js"
+import { type PacketIdAllocator, PacketIdExhaustedError } from "../../../state/packet-id.js"
 import type { QoSFlowTracker } from "../../../state/qos-flow.js"
+import { TopicAliasError } from "../../../state/topic-alias.js"
 import {
   DEFAULT_WIRE_OPTIONS,
   type LifecycleHooks,
@@ -256,7 +258,7 @@ describe("MqttWire (Server-Side)", () => {
               expect(wire.isConnected).toBe(false)
               expect(vi.getTimerCount()).toBe(0) // keepalive never started
               expect(onDisconnect).toHaveBeenCalledTimes(1)
-              expect(onDisconnect.mock.calls[0]?.[1]).toBeInstanceOf(EncodeError)
+              expect(onDisconnect.mock.calls[0]?.[1]).toMatchObject({ code: "INVALID_PACKET" })
             } finally {
               vi.useRealTimers()
             }
@@ -885,9 +887,9 @@ describe("MqttWire (Server-Side)", () => {
   })
 
   describe("ProtocolError", () => {
-    it("leaves code undefined when not built from a decode error", () => {
+    it("has code PROTOCOL_ERROR when not built from a decode error", () => {
       const error = new ProtocolError("keepalive timeout", 0x8d)
-      expect(error.code).toBeUndefined()
+      expect(error.code).toBe("PROTOCOL_ERROR")
     })
   })
 
@@ -4751,7 +4753,10 @@ describe("MqttWire refuses packets a server must not send", () => {
     })
     onSend.mockClear()
 
-    await expect(wire.disconnect(0x00, { sessionExpiryInterval: 1 })).rejects.toThrow(EncodeError)
+    await expect(wire.disconnect(0x00, { sessionExpiryInterval: 1 })).rejects.toMatchObject({
+      name: "MqttWireError",
+      code: "INVALID_PACKET"
+    })
     expect(wire.isConnected).toBe(true)
     expect(onSend).not.toHaveBeenCalled()
 
@@ -5048,7 +5053,7 @@ describe("MqttWire reason codes outside the packet's table", () => {
       payload: new Uint8Array()
     })
 
-    expect(onError).toHaveBeenCalledWith(expect.any(EncodeError))
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ code: "INVALID_PACKET" }))
     expect(sentPackets.map((bytes) => [...bytes])).toEqual([[0xe0, 0x01, 0x80]])
   })
 
@@ -5627,5 +5632,123 @@ describe("MqttWire takeover() [MQTT-3.1.4-3]", () => {
     stalled = true
     await wire.takeover()
     expect(wire.connectionState).toBe("disconnected")
+  })
+})
+
+describe("MqttWire error codes", () => {
+  /** What `call` rejected with. */
+  async function rejection(call: Promise<unknown>): Promise<unknown> {
+    return call.then(
+      () => undefined,
+      (error: unknown) => error
+    )
+  }
+
+  const payload = new Uint8Array([1])
+
+  it("codes every way publish() fails", async () => {
+    const { wire } = createWire()
+    const early = await rejection(wire.publish("t", payload))
+    expect(early).toBeInstanceOf(StateError)
+
+    await connectClient(wire, { properties: { receiveMaximum: 1, maximumPacketSize: 100 } })
+    const badTopic = await rejection(wire.publish("a/+", payload))
+    const tooLarge = await rejection(wire.publish("t", new Uint8Array(200)))
+    const tooLong = await rejection(
+      wire.publish("t", payload, { properties: { contentType: "x".repeat(65_536) } })
+    )
+    const outOfRange = await rejection(
+      wire.publish("t", payload, { properties: { messageExpiryInterval: -1 } })
+    )
+    await wire.publish("t", payload, { qos: 1 })
+    const full = await rejection(wire.publish("t", payload, { qos: 1 }))
+
+    const errors = [early, badTopic, tooLarge, tooLong, outOfRange, full]
+    for (const error of errors) {
+      expect(error).toBeInstanceOf(MqttWireError)
+    }
+    expect(errors.map((error) => (error as MqttWireError).code)).toEqual([
+      "NOT_CONNECTED",
+      "INVALID_TOPIC",
+      "MAXIMUM_PACKET_SIZE_EXCEEDED",
+      "STRING_TOO_LONG",
+      "VALUE_OUT_OF_RANGE",
+      "RECEIVE_MAXIMUM_EXCEEDED"
+    ])
+    expect((tooLong as MqttWireError).cause).toBeInstanceOf(EncodeError)
+  })
+
+  it("codes a publish() with every packet identifier in use", async () => {
+    const { wire } = createWire()
+    await connectClient(wire)
+    const { packetIds } = wire as unknown as { packetIds: PacketIdAllocator }
+    packetIds.restore(Array.from({ length: 65_535 }, (_, index) => index + 1))
+
+    const error = await rejection(wire.publish("t", payload, { qos: 1 }))
+    expect(error).toBeInstanceOf(PacketIdExhaustedError)
+    expect(error).toBeInstanceOf(MqttWireError)
+    expect(error).toMatchObject({ code: "PACKET_ID_EXHAUSTED" })
+  })
+
+  it("keeps each class's name and fields on the shared base", () => {
+    const errors: [MqttWireError, string, object][] = [
+      [
+        new ProtocolError("x", 0x81, "MALFORMED_UTF8"),
+        "ProtocolError",
+        { reasonCode: 0x81, code: "MALFORMED_UTF8" }
+      ],
+      [
+        new ConnectTimeoutError(),
+        "ConnectTimeoutError",
+        { reasonCode: 0x8d, code: "CONNECT_TIMEOUT" }
+      ],
+      [
+        new SessionTakenOverError(),
+        "SessionTakenOverError",
+        { reasonCode: 0x8e, code: "SESSION_TAKEN_OVER" }
+      ],
+      [
+        new StateError("x", "connected"),
+        "StateError",
+        { state: "connected", code: "NOT_CONNECTED" }
+      ],
+      [new TopicAliasError(3, "x"), "TopicAliasError", { alias: 3, code: "TOPIC_ALIAS_INVALID" }],
+      [new PacketTooLargeError(2, 1), "PacketTooLargeError", { size: 2, limit: 1 }],
+      [new ReceiveMaximumExceededError(1), "ReceiveMaximumExceededError", { limit: 1 }]
+    ]
+    for (const [error, name, fields] of errors) {
+      expect(error).toBeInstanceOf(MqttWireError)
+      expect(error).toMatchObject({ name, ...fields })
+    }
+  })
+
+  const refusingHooks: [string, Partial<LifecycleHooks>][] = [
+    [
+      "CONNECTION_REFUSED",
+      { onConnect: () => ({ type: PacketType.CONNACK, sessionPresent: false, reasonCode: 0x87 }) }
+    ],
+    ["PUBLISH_REFUSED", { onPublish: () => ({ reasonCode: 0x87 }) }]
+  ]
+  it.each(refusingHooks)("ends a 3.1.1 session with %s", async (code, hooks) => {
+    const onDisconnect = vi.fn()
+    const { wire } = createWire({ onDisconnect, ...hooks }, { pubackAfterDelivery: true })
+    await connectClient(wire, { protocolVersion: "3.1.1" })
+    await receivePacket(
+      wire,
+      {
+        type: PacketType.PUBLISH,
+        topic: "t",
+        qos: 1,
+        packetId: 1,
+        retain: false,
+        dup: false,
+        payload
+      },
+      "3.1.1"
+    )
+    expect(onDisconnect).toHaveBeenCalledWith(
+      undefined,
+      expect.objectContaining({ code, reasonCode: 0x87 })
+    )
   })
 })

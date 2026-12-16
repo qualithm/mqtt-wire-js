@@ -8,6 +8,7 @@
  * @packageDocumentation
  */
 
+import { MqttWireError } from "../errors.js"
 import type {
   PubackPacket,
   PubcompPacket,
@@ -119,7 +120,7 @@ export class QoSFlowTracker {
    */
   startQoS1Outbound(packet: PublishPacket, timestamp: number): void {
     if (packet.packetId === undefined) {
-      throw new Error("QoS 1 packet must have packetId")
+      throw new MqttWireError("INVALID_PACKET", "QoS 1 packet must have packetId")
     }
 
     const flow: QoS1OutboundFlow = {
@@ -140,7 +141,7 @@ export class QoSFlowTracker {
    */
   startQoS2Outbound(packet: PublishPacket, timestamp: number): void {
     if (packet.packetId === undefined) {
-      throw new Error("QoS 2 packet must have packetId")
+      throw new MqttWireError("INVALID_PACKET", "QoS 2 packet must have packetId")
     }
 
     const flow: QoS2OutboundFlow = {

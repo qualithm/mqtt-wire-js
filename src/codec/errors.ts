@@ -9,13 +9,20 @@
  *
  * - `INVALID_PACKET`: the packet breaks a rule the MQTT specification sets for its sender.
  * - `VALUE_OUT_OF_RANGE`: a number isn't an integer its field can carry.
+ * - `STRING_TOO_LONG`: a string is over 65,535 bytes of UTF-8.
+ * - `BINARY_TOO_LONG`: binary data is over 65,535 bytes.
  */
-export type EncodeErrorCode = "INVALID_PACKET" | "VALUE_OUT_OF_RANGE"
+export type EncodeErrorCode =
+  | "INVALID_PACKET"
+  | "VALUE_OUT_OF_RANGE"
+  | "STRING_TOO_LONG"
+  | "BINARY_TOO_LONG"
 
 /**
  * Error thrown when a packet or value can't be encoded. Nothing is written.
  *
  * Extends `RangeError`, so existing `instanceof RangeError` checks keep working.
+ * `MqttWire` rethrows it as an `MqttWireError` with the same code.
  */
 export class EncodeError extends RangeError {
   /** Stable error code. */

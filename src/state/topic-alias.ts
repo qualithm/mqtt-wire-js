@@ -8,15 +8,17 @@
  * @packageDocumentation
  */
 
+import { MqttWireError } from "../errors.js"
+
 /**
  * Error thrown when topic alias is invalid.
  */
-export class TopicAliasError extends Error {
+export class TopicAliasError extends MqttWireError {
   /** The invalid topic alias value. */
   readonly alias: number
 
   constructor(alias: number, message: string) {
-    super(message)
+    super("TOPIC_ALIAS_INVALID", message)
     this.name = "TopicAliasError"
     this.alias = alias
   }
