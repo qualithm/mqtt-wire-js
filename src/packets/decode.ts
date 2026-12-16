@@ -8,6 +8,7 @@
 
 import { BinaryReader } from "../codec/reader.js"
 import { PacketType } from "../constants.js"
+import { SHARED_SUBSCRIPTION_PREFIX } from "../topic.js"
 import {
   decodeError,
   type DecodeResult,
@@ -92,6 +93,23 @@ function parseFixedHeader(reader: BinaryReader): DecodeResult<FixedHeader> {
     flags,
     remainingLength: remainingLength.value
   })
+}
+
+/** Read a packet identifier, which is never 0 (5.0 [MQTT-2.2.1-3], 3.1.1 [MQTT-2.3.1-1]). */
+function readPacketId(reader: BinaryReader): DecodeResult<number> {
+  const packetId = reader.readUint16()
+  if (packetId.ok && packetId.value === 0) {
+    return err(decodeError("PROTOCOL_ERROR", "packet identifier must not be 0", "§2.2.1"))
+  }
+  return packetId
+}
+
+/** The QoS a 2-bit field holds, or a decode error for the undefined value 3. */
+function readQoS(bits: number, field: string, specRef: string): DecodeResult<QoS> {
+  if (bits === 0 || bits === 1 || bits === 2) {
+    return ok(bits)
+  }
+  return err(decodeError("MALFORMED_PACKET", `invalid ${field} value ${String(bits)}`, specRef))
 }
 
 // -----------------------------------------------------------------------------
@@ -205,17 +223,21 @@ function decodeConnectAtLevel(
   return decodeConnectBody(reader, protocolVersion, options)
 }
 
-/**
- * Decode a CONNECT after its protocol level: connect flags (clean start, will,
- * credentials), keep alive, properties (5.0), and payload (client ID, will,
- * username, password).
- */
-function decodeConnectBody(
+/** The CONNECT flags byte. */
+type ConnectFlags = {
+  cleanStart: boolean
+  willFlag: boolean
+  willQoS: QoS
+  willRetain: boolean
+  passwordFlag: boolean
+  usernameFlag: boolean
+}
+
+/** Decode the CONNECT flags byte. @see MQTT 5.0 §3.1.2.3 */
+function decodeConnectFlags(
   reader: BinaryReader,
-  protocolVersion: ProtocolVersion,
-  options: DecodeOptions
-): DecodeResult<ConnectPacket> {
-  // Connect flags
+  protocolVersion: ProtocolVersion
+): DecodeResult<ConnectFlags> {
   const connectFlags = reader.readUint8()
   if (!connectFlags.ok) {
     return connectFlags
@@ -229,10 +251,52 @@ function decodeConnectBody(
 
   const cleanStart = (flags & 0x02) !== 0
   const willFlag = (flags & 0x04) !== 0
-  const willQoS = ((flags >> 3) & 0x03) as QoS
+  // QoS 3 [MQTT-3.1.2-12]
+  const willQoS = readQoS((flags >> 3) & 0x03, "will qos", "§3.1.2.6")
+  if (!willQoS.ok) {
+    return willQoS
+  }
   const willRetain = (flags & 0x20) !== 0
   const passwordFlag = (flags & 0x40) !== 0
   const usernameFlag = (flags & 0x80) !== 0
+
+  // With no will there is no will QoS or retain [MQTT-3.1.2-11, MQTT-3.1.2-13]
+  if (!willFlag && (willQoS.value !== 0 || willRetain)) {
+    return err(
+      decodeError("MALFORMED_PACKET", "will qos and will retain must be 0 with no will", "§3.1.2.6")
+    )
+  }
+  // 5.0 allows a password alone; 3.1.1 doesn't (3.1.1 [MQTT-3.1.2-22])
+  if (protocolVersion === "3.1.1" && passwordFlag && !usernameFlag) {
+    return err(decodeError("MALFORMED_PACKET", "connect password requires a username", "§3.1.2.9"))
+  }
+
+  return ok({
+    cleanStart,
+    willFlag,
+    willQoS: willQoS.value,
+    willRetain,
+    passwordFlag,
+    usernameFlag
+  })
+}
+
+/**
+ * Decode a CONNECT after its protocol level: connect flags (clean start, will,
+ * credentials), keep alive, properties (5.0), and payload (client ID, will,
+ * username, password).
+ */
+function decodeConnectBody(
+  reader: BinaryReader,
+  protocolVersion: ProtocolVersion,
+  options: DecodeOptions
+): DecodeResult<ConnectPacket> {
+  const connectFlags = decodeConnectFlags(reader, protocolVersion)
+  if (!connectFlags.ok) {
+    return connectFlags
+  }
+  const { cleanStart, willFlag, willQoS, willRetain, passwordFlag, usernameFlag } =
+    connectFlags.value
 
   // Keep alive
   const keepAlive = reader.readUint16()
@@ -425,14 +489,17 @@ function decodePublish(
   const startOffset = reader.offset
 
   const dup = (flags & 0x08) !== 0
-  const rawQoS = (flags >> 1) & 0x03
+  const qosResult = readQoS((flags >> 1) & 0x03, "qos", "§3.3.1.2")
   const retain = (flags & 0x01) !== 0
 
-  // Validate QoS
-  if (rawQoS === 3) {
-    return err(decodeError("MALFORMED_PACKET", "invalid qos value 3", "§3.3.1.2"))
+  if (!qosResult.ok) {
+    return qosResult
   }
-  const qos = rawQoS as QoS
+  const qos = qosResult.value
+  // Only an acknowledged message is ever sent again [MQTT-3.3.1-2]
+  if (dup && qos === 0) {
+    return err(decodeError("MALFORMED_PACKET", "dup must be 0 at qos 0", "§3.3.1.1"))
+  }
 
   // Topic name
   const topic = reader.readMqttString()
@@ -443,7 +510,7 @@ function decodePublish(
   // Packet identifier (QoS > 0 only)
   let delivery: PublishDelivery = { qos: 0 }
   if (qos !== 0) {
-    const packetIdResult = reader.readUint16()
+    const packetIdResult = readPacketId(reader)
     if (!packetIdResult.ok) {
       return packetIdResult
     }
@@ -507,7 +574,7 @@ function decodePuback(
   version: ProtocolVersion,
   options: DecodeOptions
 ): DecodeResult<PubackPacket> {
-  const packetIdResult = reader.readUint16()
+  const packetIdResult = readPacketId(reader)
   if (!packetIdResult.ok) {
     return packetIdResult
   }
@@ -553,7 +620,7 @@ function decodePubrec(
   version: ProtocolVersion,
   options: DecodeOptions
 ): DecodeResult<PubrecPacket> {
-  const packetIdResult = reader.readUint16()
+  const packetIdResult = readPacketId(reader)
   if (!packetIdResult.ok) {
     return packetIdResult
   }
@@ -598,7 +665,7 @@ function decodePubrel(
   version: ProtocolVersion,
   options: DecodeOptions
 ): DecodeResult<PubrelPacket> {
-  const packetIdResult = reader.readUint16()
+  const packetIdResult = readPacketId(reader)
   if (!packetIdResult.ok) {
     return packetIdResult
   }
@@ -643,7 +710,7 @@ function decodePubcomp(
   version: ProtocolVersion,
   options: DecodeOptions
 ): DecodeResult<PubcompPacket> {
-  const packetIdResult = reader.readUint16()
+  const packetIdResult = readPacketId(reader)
   if (!packetIdResult.ok) {
     return packetIdResult
   }
@@ -682,10 +749,53 @@ function decodePubcomp(
 // -----------------------------------------------------------------------------
 
 /**
- * Decode a SUBSCRIBE packet from binary format.
+ * Decode the options byte after a topic filter. Its layout in 5.0: bits 0-1
+ * QoS, bit 2 No Local, bit 3 Retain As Published, bits 4-5 Retain Handling,
+ * bits 6-7 reserved. In 3.1.1 only bits 0-1 are used and the rest are reserved.
  *
- * Subscription options byte layout (5.0): bits 0-1: QoS, bit 2: No Local,
- * bit 3: Retain As Published, bits 4-5: Retain Handling.
+ * @see MQTT 5.0 §3.8.3.1, MQTT 3.1.1 §3.8.3
+ */
+function decodeSubscriptionOptions(
+  byte: number,
+  topicFilter: string,
+  version: ProtocolVersion
+): DecodeResult<SubscriptionOptions> {
+  const specRef = version === "5.0" ? "§3.8.3.1" : "§3.8.3"
+  const qos = readQoS(byte & 0x03, "subscription qos", specRef)
+  if (!qos.ok) {
+    return qos
+  }
+  // 5.0 [MQTT-3.8.3-5], 3.1.1 [MQTT-3-8.3-4]
+  if ((byte & (version === "5.0" ? 0xc0 : 0xfc)) !== 0) {
+    return err(
+      decodeError("MALFORMED_PACKET", "subscription options reserved bits must be 0", specRef)
+    )
+  }
+  if (version !== "5.0") {
+    return ok({ qos: qos.value })
+  }
+
+  const noLocal = (byte & 0x04) !== 0
+  // [MQTT-3.8.3-4]
+  if (noLocal && topicFilter.startsWith(SHARED_SUBSCRIPTION_PREFIX)) {
+    return err(
+      decodeError("PROTOCOL_ERROR", "no local must be 0 on a shared subscription", specRef)
+    )
+  }
+  const retainHandling = (byte >> 4) & 0x03
+  if (retainHandling !== 0 && retainHandling !== 1 && retainHandling !== 2) {
+    return err(decodeError("PROTOCOL_ERROR", "invalid retain handling value 3", specRef))
+  }
+  return ok({
+    qos: qos.value,
+    noLocal,
+    retainAsPublished: (byte & 0x08) !== 0,
+    retainHandling
+  })
+}
+
+/**
+ * Decode a SUBSCRIBE packet from binary format.
  *
  * @see MQTT 5.0 §3.8
  */
@@ -697,7 +807,7 @@ function decodeSubscribe(
 ): DecodeResult<SubscribePacket> {
   const startOffset = reader.offset
 
-  const packetIdResult = reader.readUint16()
+  const packetIdResult = readPacketId(reader)
   if (!packetIdResult.ok) {
     return packetIdResult
   }
@@ -744,24 +854,18 @@ function decodeSubscribe(
       return optionsByte
     }
 
-    const byte = optionsByte.value
-    const qos = (byte & 0x03) as QoS
-
-    let options: SubscriptionOptions
-    if (version === "5.0") {
-      options = {
-        qos,
-        noLocal: (byte & 0x04) !== 0,
-        retainAsPublished: (byte & 0x08) !== 0,
-        retainHandling: ((byte >> 4) & 0x03) as 0 | 1 | 2
-      }
-    } else {
-      options = { qos }
+    const subscriptionOptions = decodeSubscriptionOptions(
+      optionsByte.value,
+      topicFilter.value,
+      version
+    )
+    if (!subscriptionOptions.ok) {
+      return subscriptionOptions
     }
 
     subscriptions.push({
       topicFilter: topicFilter.value,
-      options
+      options: subscriptionOptions.value
     })
   }
 
@@ -798,7 +902,7 @@ function decodeSuback(
 ): DecodeResult<SubackPacket> {
   const startOffset = reader.offset
 
-  const packetIdResult = reader.readUint16()
+  const packetIdResult = readPacketId(reader)
   if (!packetIdResult.ok) {
     return packetIdResult
   }
@@ -854,7 +958,7 @@ function decodeUnsubscribe(
 ): DecodeResult<UnsubscribePacket> {
   const startOffset = reader.offset
 
-  const packetIdResult = reader.readUint16()
+  const packetIdResult = readPacketId(reader)
   if (!packetIdResult.ok) {
     return packetIdResult
   }
@@ -931,7 +1035,7 @@ function decodeUnsuback(
 ): DecodeResult<UnsubackPacket> {
   const startOffset = reader.offset
 
-  const packetIdResult = reader.readUint16()
+  const packetIdResult = readPacketId(reader)
   if (!packetIdResult.ok) {
     return packetIdResult
   }
