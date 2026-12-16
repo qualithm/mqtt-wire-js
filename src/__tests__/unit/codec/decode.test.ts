@@ -1913,7 +1913,7 @@ describe("decodePacket", () => {
         0x04, // remaining length
         0x00, // reason code (normal disconnect)
         0x02, // properties length = 2
-        0xff, // invalid property ID
+        0x7f, // invalid property ID
         0x00 // dummy value
       ])
       const result = decodePacket(bytes, "5.0")
@@ -1931,7 +1931,7 @@ describe("decodePacket", () => {
         0x04, // remaining length
         0x00, // reason code
         0x02, // properties length = 2
-        0xff, // invalid property ID
+        0x7f, // invalid property ID
         0x00 // dummy value
       ])
       const result = decodePacket(bytes, "5.0")
@@ -1951,7 +1951,7 @@ describe("decodePacket", () => {
         0x01, // packet ID
         0x00, // reason code
         0x02, // properties length = 2
-        0xff, // invalid property ID
+        0x7f, // invalid property ID
         0x00 // dummy value
       ])
       const result = decodePacket(bytes, "5.0")
