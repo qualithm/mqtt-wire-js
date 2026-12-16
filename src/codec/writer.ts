@@ -7,6 +7,7 @@
  * @packageDocumentation
  */
 
+import { checkRange } from "./errors.js"
 import { encodeMqttBinary, encodeMqttString, encodeUtf8, utf8ByteLength } from "./utf8.js"
 import { encodeVariableByteInteger, variableByteIntegerLength } from "./varint.js"
 
@@ -76,8 +77,13 @@ export class BinaryWriter {
 
   /**
    * Writes a single unsigned 8-bit integer.
+   *
+   * @param value - The integer to write
+   * @param field - Name of the field, for the error message
+   * @throws {EncodeError} when `value` is not an integer in range; nothing is written
    */
-  writeUint8(value: number): this {
+  writeUint8(value: number, field = "uint8"): this {
+    checkRange(field, value, 0, 0xff)
     this.ensureCapacity(1)
     this.buffer[this.position++] = value & 0xff
     return this
@@ -85,8 +91,13 @@ export class BinaryWriter {
 
   /**
    * Writes an unsigned 16-bit integer (big-endian).
+   *
+   * @param value - The integer to write
+   * @param field - Name of the field, for the error message
+   * @throws {EncodeError} when `value` is not an integer in range; nothing is written
    */
-  writeUint16(value: number): this {
+  writeUint16(value: number, field = "uint16"): this {
+    checkRange(field, value, 0, 0xffff)
     this.ensureCapacity(2)
     this.buffer[this.position++] = (value >> 8) & 0xff
     this.buffer[this.position++] = value & 0xff
@@ -95,8 +106,13 @@ export class BinaryWriter {
 
   /**
    * Writes an unsigned 32-bit integer (big-endian).
+   *
+   * @param value - The integer to write
+   * @param field - Name of the field, for the error message
+   * @throws {EncodeError} when `value` is not an integer in range; nothing is written
    */
-  writeUint32(value: number): this {
+  writeUint32(value: number, field = "uint32"): this {
+    checkRange(field, value, 0, 0xffffffff)
     this.ensureCapacity(4)
     this.buffer[this.position++] = (value >> 24) & 0xff
     this.buffer[this.position++] = (value >> 16) & 0xff

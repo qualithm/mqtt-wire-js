@@ -6,9 +6,9 @@
  * @packageDocumentation
  */
 
-import { EncodeError } from "../codec/errors.js"
+import { checkRange, EncodeError } from "../codec/errors.js"
 import { BinaryWriter } from "../codec/writer.js"
-import { PacketType } from "../constants.js"
+import { MAX_PACKET_ID, MIN_PACKET_ID, PacketType } from "../constants.js"
 import { PROTOCOL_LEVEL, type ProtocolVersion } from "../types.js"
 import {
   buildAuthProperties,
@@ -53,6 +53,12 @@ function requirePacket(valid: boolean, message: string, specRef: string): void {
   if (!valid) {
     throw new EncodeError("INVALID_PACKET", message, specRef)
   }
+}
+
+/** Write a packet identifier, which is never 0 [MQTT-2.2.1-3]. */
+function writePacketId(writer: BinaryWriter, packetId: number): void {
+  checkRange("packetId", packetId, MIN_PACKET_ID, MAX_PACKET_ID)
+  writer.writeUint16(packetId)
 }
 
 // -----------------------------------------------------------------------------
@@ -104,8 +110,9 @@ function encodeConnect(packet: ConnectPacket, version: ProtocolVersion): Uint8Ar
     connectFlags |= 0x02
   }
   if (packet.will) {
+    checkRange("will qos", packet.will.qos, 0, 2)
     connectFlags |= 0x04
-    connectFlags |= (packet.will.qos & 0x03) << 3
+    connectFlags |= packet.will.qos << 3
     if (packet.will.retain) {
       connectFlags |= 0x20
     }
@@ -122,7 +129,7 @@ function encodeConnect(packet: ConnectPacket, version: ProtocolVersion): Uint8Ar
   tempWriter.writeMqttString(protocolName)
   tempWriter.writeUint8(protocolLevel)
   tempWriter.writeUint8(connectFlags)
-  tempWriter.writeUint16(packet.keepAlive)
+  tempWriter.writeUint16(packet.keepAlive, "keepAlive")
 
   // Properties (5.0 only)
   if (version === "5.0") {
@@ -229,7 +236,8 @@ function encodeConnack(packet: ConnackPacket, version: ProtocolVersion): Uint8Ar
   tempWriter.writeUint8(packet.sessionPresent ? 0x01 : 0x00)
   // Reason code
   tempWriter.writeUint8(
-    version === "5.0" ? packet.reasonCode : connackReturnCode311(packet.reasonCode)
+    version === "5.0" ? packet.reasonCode : connackReturnCode311(packet.reasonCode),
+    "reasonCode"
   )
 
   // Properties (5.0 only)
@@ -270,7 +278,8 @@ function encodePublish(packet: PublishPacket, version: ProtocolVersion): Uint8Ar
   if (packet.dup) {
     flags |= 0x08
   }
-  flags |= (packet.qos & 0x03) << 1
+  checkRange("qos", packet.qos, 0, 2)
+  flags |= packet.qos << 1
   if (packet.retain) {
     flags |= 0x01
   }
@@ -280,13 +289,15 @@ function encodePublish(packet: PublishPacket, version: ProtocolVersion): Uint8Ar
 
   // Packet identifier (QoS > 0 only)
   if (packet.qos > 0) {
-    const packetId = packet.packetId ?? 0
-    requirePacket(
-      packetId !== 0,
-      `publish with qos ${String(packet.qos)} requires a non-zero packet identifier`,
-      "§2.2.1"
-    )
-    tempWriter.writeUint16(packetId)
+    const { packetId } = packet as { packetId?: number }
+    if (packetId === undefined) {
+      throw new EncodeError(
+        "INVALID_PACKET",
+        `publish with qos ${String(packet.qos)} requires a packet identifier`,
+        "§2.2.1"
+      )
+    }
+    writePacketId(tempWriter, packetId)
   }
 
   // Properties (5.0 only)
@@ -338,7 +349,7 @@ function encodePubAckType(
   const flags = packetType === PacketType.PUBREL ? 0x02 : 0x00
 
   // Packet identifier
-  tempWriter.writeUint16(packet.packetId)
+  writePacketId(tempWriter, packet.packetId)
 
   // For 5.0, include reason code and properties if present
   if (version === "5.0") {
@@ -351,7 +362,7 @@ function encodePubAckType(
 
     // Only include reason code if non-zero or has properties
     if (reasonCode !== 0x00 || hasProperties) {
-      tempWriter.writeUint8(reasonCode)
+      tempWriter.writeUint8(reasonCode, "reasonCode")
 
       if (hasProperties) {
         const rawProps = buildPubAckProperties(packet.properties)
@@ -413,7 +424,7 @@ function encodeSubscribe(packet: SubscribePacket, version: ProtocolVersion): Uin
   const flags = 0x02
 
   // Packet identifier
-  tempWriter.writeUint16(packet.packetId)
+  writePacketId(tempWriter, packet.packetId)
 
   // Properties (5.0 only)
   if (version === "5.0") {
@@ -428,21 +439,24 @@ function encodeSubscribe(packet: SubscribePacket, version: ProtocolVersion): Uin
   // Payload - subscriptions
   for (const sub of packet.subscriptions) {
     tempWriter.writeMqttString(sub.topicFilter)
+    checkRange("qos", sub.options.qos, 0, 2)
 
     if (version === "5.0") {
       // Subscription options byte
-      let options = sub.options.qos & 0x03
+      let options: number = sub.options.qos
       if (sub.options.noLocal === true) {
         options |= 0x04
       }
       if (sub.options.retainAsPublished === true) {
         options |= 0x08
       }
-      options |= ((sub.options.retainHandling ?? 0) & 0x03) << 4
+      const retainHandling = sub.options.retainHandling ?? 0
+      checkRange("retainHandling", retainHandling, 0, 2)
+      options |= retainHandling << 4
       tempWriter.writeUint8(options)
     } else {
       // 3.1.1 - just QoS
-      tempWriter.writeUint8(sub.options.qos & 0x03)
+      tempWriter.writeUint8(sub.options.qos)
     }
   }
 
@@ -469,7 +483,7 @@ function encodeSuback(packet: SubackPacket, version: ProtocolVersion): Uint8Arra
   const tempWriter = new BinaryWriter()
 
   // Packet identifier
-  tempWriter.writeUint16(packet.packetId)
+  writePacketId(tempWriter, packet.packetId)
 
   // Properties (5.0 only)
   if (version === "5.0") {
@@ -483,7 +497,7 @@ function encodeSuback(packet: SubackPacket, version: ProtocolVersion): Uint8Arra
 
   // Payload - reason codes; 3.1.1 has a single failure code, 0x80 (§3.9.3)
   for (const code of packet.reasonCodes) {
-    tempWriter.writeUint8(version !== "5.0" && code >= 0x80 ? 0x80 : code)
+    tempWriter.writeUint8(version !== "5.0" && code >= 0x80 ? 0x80 : code, "reasonCode")
   }
 
   const remainingLength = tempWriter.length
@@ -518,7 +532,7 @@ function encodeUnsubscribe(packet: UnsubscribePacket, version: ProtocolVersion):
   const flags = 0x02
 
   // Packet identifier
-  tempWriter.writeUint16(packet.packetId)
+  writePacketId(tempWriter, packet.packetId)
 
   // Properties (5.0 only)
   if (version === "5.0") {
@@ -558,7 +572,7 @@ function encodeUnsuback(packet: UnsubackPacket, version: ProtocolVersion): Uint8
   const tempWriter = new BinaryWriter()
 
   // Packet identifier
-  tempWriter.writeUint16(packet.packetId)
+  writePacketId(tempWriter, packet.packetId)
 
   // Properties and reason codes (5.0 only)
   if (version === "5.0") {
@@ -577,7 +591,7 @@ function encodeUnsuback(packet: UnsubackPacket, version: ProtocolVersion): Uint8
       "§3.11.3"
     )
     for (const code of reasonCodes) {
-      tempWriter.writeUint8(code)
+      tempWriter.writeUint8(code, "reasonCode")
     }
   }
 
@@ -658,7 +672,7 @@ function encodeDisconnect(
 
   // Omit reason code and properties if both are default
   if (reasonCode !== 0x00 || hasProperties) {
-    tempWriter.writeUint8(reasonCode)
+    tempWriter.writeUint8(reasonCode, "reasonCode")
 
     if (hasProperties) {
       const rawProps = buildDisconnectProperties(packet.properties)
@@ -704,7 +718,7 @@ function encodeAuth(packet: AuthPacket, version: ProtocolVersion): Uint8Array {
 
   // Can omit reason code and properties if reason code is 0x00 and no properties
   if (reasonCode !== 0x00 || hasProperties) {
-    tempWriter.writeUint8(reasonCode)
+    tempWriter.writeUint8(reasonCode, "reasonCode")
 
     if (hasProperties) {
       const rawProps = buildAuthProperties(packet.properties)
@@ -748,7 +762,8 @@ export type EncodeOptions = {
  * @param options - Who sends the packet, for the rules that bind one side
  * @returns Encoded packet bytes
  * @throws {EncodeError} when the packet is one the specification forbids sending, such as a
- *   QoS 1 or 2 PUBLISH with no packet identifier or an empty SUBSCRIBE
+ *   QoS 1 or 2 PUBLISH with no packet identifier or an empty SUBSCRIBE, or a number isn't an
+ *   integer its field can carry
  *
  * @example
  * ```ts
