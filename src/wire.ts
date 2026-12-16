@@ -1281,8 +1281,9 @@ export class MqttWire {
 
   /**
    * The PUBACK or PUBREC answering a delivered publish, or undefined when
-   * there is none to send. MQTT 3.1.1 can't carry a reason code, so a failure
-   * outcome has none, and the caller closes the connection instead.
+   * there is none to send. MQTT 3.1.1 can't carry a reason code, so there a
+   * failure outcome has a plain one only when its `mqtt311` asks for it, and
+   * `refuse311` handles the rest.
    */
   private ackFor<T extends PubackPacket | PubrecPacket>(
     ack: T,
@@ -1292,7 +1293,7 @@ export class MqttWire {
       return ack
     }
     if (this.protocolVersion !== "5.0") {
-      return outcome.reasonCode < 0x80 ? ack : undefined
+      return outcome.reasonCode < 0x80 || outcome.mqtt311 === "ack" ? ack : undefined
     }
     return {
       ...ack,
@@ -1491,7 +1492,7 @@ export class MqttWire {
           return
         }
         if (answer === undefined) {
-          await this.closeOnRefused311(packetId, outcome)
+          await this.refuse311(packetId, outcome)
           return
         }
         await this.sendPacket(answer)
@@ -1556,7 +1557,7 @@ export class MqttWire {
         return
       }
       if (answer === undefined) {
-        await this.closeOnRefused311(pubrec.packetId, outcome)
+        await this.refuse311(pubrec.packetId, outcome)
         return
       }
       if ((answer.reasonCode ?? 0x00) < 0x80) {
@@ -1569,15 +1570,16 @@ export class MqttWire {
   }
 
   /**
-   * End an MQTT 3.1.1 session whose publish the hook refused. 3.1.1 has no
-   * reason code to send and a client resends an unacknowledged publish only on
-   * reconnect [MQTT-4.4.0-1], so the connection closes with no acknowledgement
-   * and no DISCONNECT, through `onError` and `onDisconnect`.
+   * Handle an MQTT 3.1.1 publish the hook refused and gave no acknowledgement.
+   * 3.1.1 has no reason code to send and a client resends an unacknowledged
+   * publish only on reconnect [MQTT-4.4.0-1], so unless the outcome withholds
+   * the acknowledgement and keeps the session, the connection closes with no
+   * acknowledgement and no DISCONNECT, through `onError` and `onDisconnect`.
    */
-  private async closeOnRefused311(
-    packetId: number,
-    outcome: PublishOutcome | undefined
-  ): Promise<void> {
+  private async refuse311(packetId: number, outcome: PublishOutcome | undefined): Promise<void> {
+    if (outcome?.mqtt311 === "withhold") {
+      return
+    }
     const reasonCode = outcome?.reasonCode ?? 0x80
     await this.handleProtocolError(
       new ProtocolError(

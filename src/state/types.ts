@@ -198,6 +198,20 @@ export type PublishOutcome = {
   readonly reasonCode: PubackReasonCode
   /** Human-readable reason, sent as the PUBACK's or PUBREC's reason string (5.0) */
   readonly reasonString?: string
+  /**
+   * What a failure `reasonCode` does on MQTT 3.1.1, whose PUBACK and PUBREC
+   * can't carry it. MQTT 5.0 ignores this, and so does a success.
+   *
+   * - `"close"` (the default) ends the session with no acknowledgement, so the
+   *   client resends the message when it reconnects. For a failure that may
+   *   pass, such as a broker that is busy.
+   * - `"ack"` acknowledges the message and drops it. For one that would fail
+   *   every time, such as a topic the client may not use, which `"close"` would
+   *   have the client reconnect and resend for ever.
+   * - `"withhold"` sends nothing and keeps the session, so the client resends
+   *   the message only when it next reconnects.
+   */
+  readonly mqtt311?: "close" | "ack" | "withhold"
 }
 
 /**
@@ -218,7 +232,9 @@ export type PublishOutcome = {
  * has no PUBACK or PUBREC reason code, and a 3.1.1 client resends only after
  * it reconnects, so there a failure outcome ends the session like a throw:
  * no acknowledgement, no DISCONNECT, and `onError` and `onDisconnect` get a
- * `ProtocolError` carrying the outcome's reason code. Outside `pubackAfterDelivery` the
+ * `ProtocolError` carrying the outcome's reason code. Set the outcome's
+ * `mqtt311` to `"ack"` to acknowledge and drop the message there instead, or to
+ * `"withhold"` to send nothing and keep the session. Outside `pubackAfterDelivery` the
  * acknowledgement goes out first; outside `pubackAfterDelivery`, and for QoS
  * 0, a returned outcome is ignored.
  * The packet's topic is already resolved from topic alias if applicable, and
