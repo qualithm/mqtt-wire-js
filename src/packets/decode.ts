@@ -13,6 +13,7 @@ import {
   type DecodeResult,
   err,
   ok,
+  PROTOCOL_LEVEL,
   type ProtocolVersion,
   type QoS,
   type ReasonCode
@@ -146,8 +147,9 @@ function decodeWillMessage(
 /**
  * Decode a CONNECT packet from binary format.
  *
- * Parses protocol name/level, connect flags (clean start, will, credentials),
- * keep alive, properties (5.0), and payload (client ID, will, username, password).
+ * Reads the protocol name and level, which every version places first, then
+ * the rest at that version. An error past the level carries it, so a server
+ * can answer in the version the client speaks.
  *
  * @see MQTT 5.0 §3.1
  */
@@ -161,8 +163,8 @@ function decodeConnect(
   if (!protocolName.ok) {
     return protocolName
   }
-
-  if (protocolName.value !== "MQTT" && protocolName.value !== "MQIsdp") {
+  const name = protocolName.value
+  if (name !== "MQTT" && name !== "MQIsdp") {
     return err(decodeError("PROTOCOL_ERROR", "invalid protocol name", "§3.1.2.1"))
   }
 
@@ -171,22 +173,48 @@ function decodeConnect(
   if (!protocolLevel.ok) {
     return protocolLevel
   }
+  const level = protocolLevel.value
 
-  let protocolVersion: ProtocolVersion
-  if (protocolLevel.value === 4) {
-    protocolVersion = "3.1.1"
-  } else if (protocolLevel.value === 5) {
-    protocolVersion = "5.0"
-  } else {
+  const result = decodeConnectAtLevel(reader, name, level, options)
+  return result.ok ? result : err({ ...result.error, protocolLevel: level })
+}
+
+/** Check the protocol name against the level, then decode the rest of the CONNECT. */
+function decodeConnectAtLevel(
+  reader: BinaryReader,
+  name: "MQTT" | "MQIsdp",
+  level: number,
+  options: DecodeOptions
+): DecodeResult<ConnectPacket> {
+  if (level !== PROTOCOL_LEVEL["3.1.1"] && level !== PROTOCOL_LEVEL["5.0"]) {
     return err(
       decodeError(
-        "PROTOCOL_ERROR",
-        `unsupported protocol level: ${String(protocolLevel.value)}`,
+        "UNSUPPORTED_PROTOCOL_VERSION",
+        `unsupported protocol level: ${String(level)}`,
         "§3.1.2.2"
       )
     )
   }
+  if (name !== "MQTT") {
+    // "MQIsdp" names MQTT 3.1, which is level 3.
+    return err(
+      decodeError("PROTOCOL_ERROR", `invalid protocol name for level ${String(level)}`, "§3.1.2.1")
+    )
+  }
+  const protocolVersion = level === PROTOCOL_LEVEL["5.0"] ? "5.0" : "3.1.1"
+  return decodeConnectBody(reader, protocolVersion, options)
+}
 
+/**
+ * Decode a CONNECT after its protocol level: connect flags (clean start, will,
+ * credentials), keep alive, properties (5.0), and payload (client ID, will,
+ * username, password).
+ */
+function decodeConnectBody(
+  reader: BinaryReader,
+  protocolVersion: ProtocolVersion,
+  options: DecodeOptions
+): DecodeResult<ConnectPacket> {
   // Connect flags
   const connectFlags = reader.readUint8()
   if (!connectFlags.ok) {

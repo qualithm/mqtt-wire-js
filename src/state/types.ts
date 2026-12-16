@@ -373,7 +373,8 @@ export type MqttWireOptions = {
    * and separately a CONNECT's will properties. Over it, the packet is refused
    * before the next pair is decoded, so it never reaches a hook: the session
    * ends with DISCONNECT 0x97 (Quota exceeded) on a connected MQTT 5.0
-   * session, and closes otherwise. A non-negative integer or `Infinity`; the
+   * session, or a CONNACK with that code for a 5.0 CONNECT, and closes
+   * otherwise. A non-negative integer or `Infinity`; the
    * constructor throws a `RangeError` otherwise. Default `Infinity`
    * (unbounded).
    */
@@ -382,7 +383,8 @@ export type MqttWireOptions = {
    * The longest property block, in bytes (its length prefix not counted).
    * Over it, the packet is refused before any property is decoded, so it never
    * reaches a hook: the session ends with DISCONNECT 0x95 (Packet too large) on
-   * a connected MQTT 5.0 session, and closes otherwise. A non-negative integer
+   * a connected MQTT 5.0 session, or a CONNACK with that code for a 5.0
+   * CONNECT, and closes otherwise. A non-negative integer
    * or `Infinity`; the constructor throws a `RangeError` otherwise. Default
    * `Infinity` (unbounded).
    */

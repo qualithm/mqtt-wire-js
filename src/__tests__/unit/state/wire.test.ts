@@ -3864,7 +3864,7 @@ describe("MqttWire decode limits", () => {
     await connectClient(wire, { properties: { userProperties: userProperties(3) } })
 
     expect(onConnect).not.toHaveBeenCalled()
-    expect(sentPackets).toHaveLength(0)
+    expect(sentPackets.map((bytes) => [...bytes])).toEqual([[0x20, 0x03, 0x00, 0x97, 0x00]])
     expect((onError.mock.calls[0][0] as ProtocolError).reasonCode).toBe(0x97)
     expect(onDisconnect).toHaveBeenCalledTimes(1)
     expect(wire.isConnected).toBe(false)
@@ -4858,5 +4858,128 @@ describe("MqttWire keepalive measures packets from the client [MQTT-3.1.2-22]", 
     expect(wire.connectionState).toBe("disconnected")
     expect(sends).toBe(1)
     expect(errors).toHaveLength(1)
+  })
+})
+
+describe("MqttWire CONNECTs that don't decode", () => {
+  const MQTT = [0x00, 0x04, 0x4d, 0x51, 0x54, 0x54]
+  const MQISDP = [0x00, 0x06, 0x4d, 0x51, 0x49, 0x73, 0x64, 0x70]
+  /** Clean start, keepalive 60, then the client ID "c" as 3.1.1 places it. */
+  const REST = [0x02, 0x00, 0x3c, 0x00, 0x01, 0x63]
+
+  function connectBytes(...body: number[]): Uint8Array {
+    return new Uint8Array([0x10, body.length, ...body])
+  }
+
+  /** Receive `bytes` on a new wire and report what it sent and which errors it raised. */
+  async function refused(
+    bytes: Uint8Array,
+    options: MqttWireOptions = {}
+  ): Promise<{ sent: number[][]; error: ProtocolError | undefined; order: string[] }> {
+    const order: string[] = []
+    const errors: Error[] = []
+    const { wire, sentPackets, onConnect } = createWire(
+      {
+        onError: (error) => {
+          order.push(`error after ${String(sentPackets.length)} sent`)
+          errors.push(error)
+        },
+        onDisconnect: () => {
+          order.push("disconnect")
+        }
+      },
+      options
+    )
+    await wire.receive(bytes)
+    expect(onConnect).not.toHaveBeenCalled()
+    expect(wire.connectionState).toBe("disconnected")
+    expect(errors).toHaveLength(1)
+    return {
+      sent: sentPackets.map((packet) => [...packet]),
+      error: errors[0] as ProtocolError,
+      order
+    }
+  }
+
+  it.each([
+    ["MQTT at level 3", [...MQTT, 0x03]],
+    ["MQTT at level 6", [...MQTT, 0x06]],
+    ["MQIsdp at level 3", [...MQISDP, 0x03]]
+  ])("answers %s with return code 0x01, then closes [3.1.1 MQTT-3.1.2-2]", async (_name, start) => {
+    for (const batchReplies of [false, true]) {
+      const { sent, error, order } = await refused(connectBytes(...start, ...REST), {
+        batchReplies
+      })
+      expect(sent).toEqual([[0x20, 0x02, 0x00, 0x01]])
+      expect(error).toMatchObject({ reasonCode: 0x84, code: "UNSUPPORTED_PROTOCOL_VERSION" })
+      expect(order).toEqual(["error after 1 sent", "disconnect"])
+    }
+  })
+
+  it("answers a malformed 5.0 CONNECT with a 5.0 CONNACK 0x81", async () => {
+    // Connect flags with the reserved bit set
+    const { sent, error } = await refused(connectBytes(...MQTT, 0x05, 0x03, 0x00, 0x3c, 0x00))
+    expect(sent).toEqual([[0x20, 0x03, 0x00, 0x81, 0x00]])
+    expect(error).toMatchObject({ reasonCode: 0x81, code: "MALFORMED_PACKET" })
+  })
+
+  it("answers a 5.0 CONNECT that breaks the protocol with a 5.0 CONNACK 0x82", async () => {
+    // Receive Maximum 0
+    const { sent, error } = await refused(
+      connectBytes(...MQTT, 0x05, 0x02, 0x00, 0x3c, 0x03, 0x21, 0x00, 0x00, 0x00, 0x01, 0x63)
+    )
+    expect(sent).toEqual([[0x20, 0x03, 0x00, 0x82, 0x00]])
+    expect(error).toMatchObject({ reasonCode: 0x82, code: "PROTOCOL_ERROR" })
+  })
+
+  it("closes a malformed 3.1.1 CONNECT with no CONNACK [3.1.1 MQTT-3.1.4-1]", async () => {
+    const { sent } = await refused(connectBytes(...MQTT, 0x04, 0x03, ...REST.slice(1)))
+    expect(sent).toEqual([])
+  })
+
+  it.each([
+    [4, []],
+    [5, [[0x20, 0x03, 0x00, 0x82, 0x00]]]
+  ])("refuses MQIsdp at level %i", async (level, answer) => {
+    const { sent, error } = await refused(connectBytes(...MQISDP, level, ...REST))
+    expect(sent).toEqual(answer)
+    expect(error).toMatchObject({ reasonCode: 0x82, code: "PROTOCOL_ERROR" })
+  })
+
+  it("answers a second CONNECT at an unsupported level with DISCONNECT 0x82", async () => {
+    const { wire, sentPackets } = createWire()
+    await connectClient(wire)
+    await wire.receive(connectBytes(...MQTT, 0x06, ...REST))
+
+    expect([...sentPackets[sentPackets.length - 1]]).toEqual([0xe0, 0x01, 0x82])
+  })
+
+  it("gives up on a CONNACK the transport never takes after closeTimeoutMs", async () => {
+    const onDisconnect = vi.fn()
+    const { wire } = createWire(
+      { onSend: async () => new Promise(() => undefined), onDisconnect },
+      { closeTimeoutMs: 10 }
+    )
+    await wire.receive(connectBytes(...MQTT, 0x03, ...REST))
+    expect(onDisconnect).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe("MqttWire reason codes for decode errors", () => {
+  it.each([
+    // PUBLISH to "t" with Payload Format Indicator twice
+    ["a repeated property", [0x30, 0x08, 0x00, 0x01, 0x74, 0x04, 0x01, 0x00, 0x01, 0x00]],
+    // PUBLISH to "t" with Subscription Identifier 1 [MQTT-3.3.4-6]
+    ["a Subscription Identifier", [0x30, 0x06, 0x00, 0x01, 0x74, 0x02, 0x0b, 0x01]]
+  ])("ends the session with 0x82 for %s in a client's PUBLISH", async (_name, bytes) => {
+    const onError = vi.fn()
+    const { wire, sentPackets } = createWire({ onError })
+    await connectClient(wire)
+    await wire.receive(new Uint8Array(bytes))
+
+    expect(onError).toHaveBeenCalledWith(
+      expect.objectContaining({ reasonCode: 0x82, code: "PROTOCOL_ERROR" })
+    )
+    expect([...sentPackets[sentPackets.length - 1]]).toEqual([0xe0, 0x01, 0x82])
   })
 })
