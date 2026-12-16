@@ -218,7 +218,8 @@ export type PublishOutcome = {
  * `ProtocolError` carrying the outcome's reason code. Outside `pubackAfterDelivery` the
  * acknowledgement goes out first; outside `pubackAfterDelivery`, and for QoS
  * 0, a returned outcome is ignored.
- * The packet's topic is already resolved from topic alias if applicable.
+ * The packet's topic is already resolved from topic alias if applicable, and
+ * is a valid topic name: never empty, with no wildcard.
  */
 export type OnPublishHook = (
   packet: PublishPacket,
@@ -230,7 +231,10 @@ export type OnPublishHook = (
 /**
  * Hook called when client sends SUBSCRIBE.
  *
- * Returns SUBACK with granted QoS or failure codes.
+ * Returns SUBACK with granted QoS or failure codes, one per subscription in
+ * `packet`. The wire has already checked every topic filter: on MQTT 5.0 it
+ * leaves an invalid one out of `packet` and answers it with 0x8F itself, and on
+ * 3.1.1 it ends the session instead.
  */
 export type OnSubscribeHook = (
   packet: SubscribePacket,
@@ -240,7 +244,8 @@ export type OnSubscribeHook = (
 /**
  * Hook called when client sends UNSUBSCRIBE.
  *
- * Returns UNSUBACK with success/failure codes.
+ * Returns UNSUBACK with success/failure codes, one per topic filter in
+ * `packet`. Invalid filters are left out of it, as for `onSubscribe`.
  */
 export type OnUnsubscribeHook = (
   packet: UnsubscribePacket,
