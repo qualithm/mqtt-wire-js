@@ -10,7 +10,11 @@
 import mqtt, { type MqttClient } from "mqtt"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 
-import { SessionTakenOverError } from "../../wire.js"
+import {
+  PacketTooLargeError,
+  ReceiveMaximumExceededError,
+  SessionTakenOverError
+} from "../../wire.js"
 import { TestServer } from "./test-server.js"
 
 describe("mqtt.js conformance", () => {
@@ -32,6 +36,70 @@ describe("mqtt.js conformance", () => {
       client = null
     }
     await server.stop()
+  })
+
+  describe("limits the client sets in CONNECT [§3.1.2.11]", () => {
+    it("keeps to its Receive Maximum and Maximum Packet Size", async () => {
+      client = mqtt.connect(server.url, {
+        clientId: "limited-client",
+        protocolVersion: 5,
+        properties: { receiveMaximum: 1, maximumPacketSize: 64 }
+      })
+      // mqtt.js sends PUBACK once this calls back, so holding it fills the window
+      const held: (() => void)[] = []
+      const topics: string[] = []
+      client.handleMessage = (packet, callback) => {
+        topics.push(packet.topic)
+        held.push(callback)
+      }
+      const errors: Error[] = []
+      client.on("error", (error) => errors.push(error))
+      await new Promise<void>((resolve) =>
+        client!.once("connect", () => {
+          resolve()
+        })
+      )
+      const wire = server.getWire("limited-client")!
+
+      const acknowledged = new Promise<void>((resolve) => {
+        client!.on("packetsend", (packet) => {
+          if (packet.cmd === "puback") {
+            resolve()
+          }
+        })
+      })
+      await wire.publish("first", new Uint8Array(1), { qos: 1 })
+      await expect(wire.publish("second", new Uint8Array(1), { qos: 1 })).rejects.toBeInstanceOf(
+        ReceiveMaximumExceededError
+      )
+      await expect(wire.publish("large", new Uint8Array(64))).rejects.toBeInstanceOf(
+        PacketTooLargeError
+      )
+      // QoS 0 takes no slot
+      await wire.publish("zero", new Uint8Array(1))
+
+      await expect.poll(() => held.length).toBeGreaterThan(0)
+      held.shift()!()
+      await acknowledged
+      await expect
+        .poll(async () =>
+          wire.publish("third", new Uint8Array(1), { qos: 1 }).then(
+            () => "sent",
+            () => "refused"
+          )
+        )
+        .toBe("sent")
+      await expect
+        .poll(() => {
+          held.splice(0).forEach((callback) => {
+            callback()
+          })
+          return topics
+        })
+        .toEqual(["first", "zero", "third"])
+      expect(client.connected).toBe(true)
+      expect(errors).toEqual([])
+    })
   })
 
   describe("CONNECT/CONNACK [§3.1, §3.2]", () => {
