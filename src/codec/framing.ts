@@ -218,6 +218,77 @@ export function parsePacketFrame(buffer: Uint8Array, offset = 0): DecodeResult<P
 }
 
 // -----------------------------------------------------------------------------
+// Packet Arrival
+// -----------------------------------------------------------------------------
+
+/** Longest fixed header: 1 type byte plus a 4-byte remaining length. */
+const MAX_FIXED_HEADER_SIZE = 5
+
+/**
+ * Follows packet boundaries through a byte stream, keeping none of the bytes,
+ * to tell when a chunk completes a packet. `StreamFramer` finds that out only
+ * once the chunk is handled, which may be long after it arrived.
+ */
+export class PacketArrivals {
+  /** Bytes of the fixed header seen so far; 0 between packets and in a body. */
+  private headerBytes = 0
+  private remainingLength = 0
+  private multiplier = 1
+  /** Bytes of the current packet's body still to come. */
+  private body = 0
+  /** The stream had a malformed length, so no boundary after it is known. */
+  private lost = false
+
+  /**
+   * Follow one chunk.
+   *
+   * @param chunk - The bytes, in arrival order
+   * @returns Whether the chunk holds the last byte of at least one packet
+   */
+  push(chunk: Uint8Array): boolean {
+    let completed = false
+    let offset = 0
+    while (offset < chunk.length && !this.lost) {
+      if (this.body > 0) {
+        const taken = Math.min(this.body, chunk.length - offset)
+        this.body -= taken
+        offset += taken
+        completed ||= this.body === 0
+        continue
+      }
+      const byte = chunk[offset++]
+      this.headerBytes++
+      if (this.headerBytes === 1) {
+        continue // the packet type and flags
+      }
+      this.remainingLength += (byte & 0x7f) * this.multiplier
+      this.multiplier *= 128
+      if ((byte & 0x80) === 0) {
+        this.body = this.remainingLength
+        completed ||= this.body === 0
+        this.startHeader()
+      } else {
+        this.lost = this.headerBytes === MAX_FIXED_HEADER_SIZE
+      }
+    }
+    return completed
+  }
+
+  /** Forget the stream, ready for a new one. */
+  clear(): void {
+    this.startHeader()
+    this.body = 0
+    this.lost = false
+  }
+
+  private startHeader(): void {
+    this.headerBytes = 0
+    this.remainingLength = 0
+    this.multiplier = 1
+  }
+}
+
+// -----------------------------------------------------------------------------
 // Stream Buffer
 // -----------------------------------------------------------------------------
 
@@ -226,9 +297,6 @@ const MIN_CAPACITY = 256
 
 /** An idle receive buffer above this size is released rather than kept. */
 const RETAIN_CAPACITY = 64 * 1024
-
-/** Longest fixed header: 1 type byte plus a 4-byte remaining length. */
-const MAX_FIXED_HEADER_SIZE = 5
 
 const EMPTY = new Uint8Array(0)
 

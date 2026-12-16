@@ -8,7 +8,7 @@
  * @packageDocumentation
  */
 
-import { StreamFramer } from "./codec/framing.js"
+import { PacketArrivals, StreamFramer } from "./codec/framing.js"
 import { PacketType } from "./constants.js"
 import {
   type DecodeLimits,
@@ -317,6 +317,9 @@ export class MqttWire {
   // Stream framing
   private readonly framer: StreamFramer
 
+  /** Tells the keepalive when a chunk completes a packet, before it is handled. */
+  private readonly arrivals = new PacketArrivals()
+
   // Packet ID allocation (for server → client messages)
   private readonly packetIds: PacketIdAllocator = new PacketIdAllocator()
 
@@ -339,6 +342,7 @@ export class MqttWire {
   private connecting: Promise<void> | null = null
   /** Settles once the CONNACK handed to `onSend` is sent or its send fails. */
   private connackSend: Promise<void> | null = null
+  /** When the last complete packet from the client arrived (ms since epoch). */
   private lastActivity = 0
   /** The last error `onSend` threw, so a hook-error close skips sending. */
   private lastSendError: unknown = undefined
@@ -483,8 +487,12 @@ export class MqttWire {
    */
   async receive(data: Uint8Array): Promise<void> {
     const { generation } = this
-    // Bytes arriving count as activity even while an earlier chunk is handled.
-    this.lastActivity = Date.now()
+    // Only a whole control packet from the client restarts the keepalive
+    // [MQTT-3.1.2-22], and it does so on arrival: this chunk may wait for an
+    // earlier one whose hook is slow.
+    if (this.arrivals.push(data)) {
+      this.lastActivity = Date.now()
+    }
     // With no call in flight, start at once, so the chunk's handling begins
     // before this returns, as it did before calls were serialized.
     const queued =
@@ -537,7 +545,6 @@ export class MqttWire {
     }
     this.sessionStarted = true
     this.framer.push(data)
-    this.lastActivity = Date.now()
     const { generation } = this
 
     if (!this.options.batchReplies || this.replyBatch !== null) {
@@ -1517,9 +1524,10 @@ export class MqttWire {
 
     this.keepAliveTimer = setInterval(
       () => {
+        // The server's own sends don't count: a half-open connection takes them.
         const elapsed = Date.now() - this.lastActivity
 
-        // If no activity for 1.5x keepalive, consider connection dead
+        // If no packet for 1.5x keepalive, consider connection dead
         if (elapsed >= timeout) {
           this.handleProtocolError(new ProtocolError("keepalive timeout", 0x8d)).catch(
             (error: unknown) => {
@@ -1645,7 +1653,6 @@ export class MqttWire {
 
   /** Hand `parts` to `onSend` as one buffer. */
   private async transmit(parts: readonly Uint8Array[]): Promise<void> {
-    this.lastActivity = Date.now()
     try {
       await this.hooks.onSend(concatBytes(parts))
     } catch (error) {
@@ -1678,6 +1685,7 @@ export class MqttWire {
     this.stopKeepalive()
     this.stopConnectTimer()
     this.framer.clear()
+    this.arrivals.clear()
     this.topicAliases?.clear()
   }
 
