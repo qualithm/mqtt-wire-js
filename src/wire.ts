@@ -41,6 +41,7 @@ import {
 } from "./reason-codes.js"
 import { PacketIdAllocator } from "./state/packet-id.js"
 import { QoSFlowTracker } from "./state/qos-flow.js"
+import { SubscriptionIdentifiers } from "./state/subscription-ids.js"
 import { TopicAliasError, TopicAliasManager } from "./state/topic-alias.js"
 import {
   type ConnectionState,
@@ -213,6 +214,7 @@ type ServerCapabilities = {
   readonly maximumQoS: QoS
   readonly retainAvailable: boolean
   readonly topicAliasMaximum: number
+  readonly subscriptionIdentifiersAvailable: boolean
 }
 
 /** The lower of two QoS levels. */
@@ -407,6 +409,9 @@ export class MqttWire {
 
   // Topic alias management
   private topicAliases: TopicAliasManager | null = null
+
+  /** Identifiers of the subscriptions granted on this connection. */
+  private readonly subscriptionIds = new SubscriptionIdentifiers()
 
   // Keepalive timer
   private keepAliveTimer: ReturnType<typeof setTimeout> | null = null
@@ -708,6 +713,11 @@ export class MqttWire {
    * Nothing is sent, and no packet ID or topic alias is used, when the
    * message breaks a limit the client set in CONNECT.
    *
+   * On MQTT 5.0 the PUBLISH carries the Subscription Identifier of every
+   * subscription granted on this connection that `topic` matches
+   * [MQTT-3.3.4-3], unless `options.properties.subscriptionIdentifiers` gives
+   * them.
+   *
    * @param topic - Topic name
    * @param payload - Message payload
    * @param options - Publish options
@@ -762,8 +772,7 @@ export class MqttWire {
       retain: options.retain ?? false,
       dup: options.dup ?? false,
       payload,
-      properties:
-        topicAlias !== undefined ? { ...options.properties, topicAlias } : options.properties
+      properties: this.publishProperties(topic, topicAlias, options.properties)
     }
 
     // Any id encodes to the same two bytes, so the size check needs no real one.
@@ -787,6 +796,26 @@ export class MqttWire {
 
     await this.sendPacket(outbound)
     return outbound.packetId
+  }
+
+  /** The caller's properties with the topic alias and Subscription Identifiers added. */
+  private publishProperties(
+    topic: string,
+    topicAlias: number | undefined,
+    given: PublishPacket["properties"]
+  ): PublishPacket["properties"] {
+    const subscriptionIdentifiers =
+      this.protocolVersion === "5.0" && given?.subscriptionIdentifiers === undefined
+        ? this.subscriptionIds.matching(topic)
+        : []
+    if (topicAlias === undefined && subscriptionIdentifiers.length === 0) {
+      return given
+    }
+    return {
+      ...given,
+      ...(topicAlias !== undefined && { topicAlias }),
+      ...(subscriptionIdentifiers.length > 0 && { subscriptionIdentifiers })
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1085,7 +1114,8 @@ export class MqttWire {
       receiveMaximum: this.serverReceiveMaximum,
       maximumQoS: this.options.maximumQoS,
       retainAvailable: this.options.retainAvailable,
-      topicAliasMaximum: Math.min(65535, this.options.topicAliasMaximum ?? 0)
+      topicAliasMaximum: Math.min(65535, this.options.topicAliasMaximum ?? 0),
+      subscriptionIdentifiersAvailable: true
     }
   }
 
@@ -1113,7 +1143,11 @@ export class MqttWire {
       receiveMaximum: Math.min(asked.receiveMaximum ?? 65535, limits.receiveMaximum),
       maximumQoS: lowerQoS(asked.maximumQoS ?? 2, limits.maximumQoS),
       retainAvailable: (asked.retainAvailable ?? true) && limits.retainAvailable,
-      topicAliasMaximum: Math.min(asked.topicAliasMaximum ?? limits.topicAliasMaximum, aliasCeiling)
+      topicAliasMaximum: Math.min(
+        asked.topicAliasMaximum ?? limits.topicAliasMaximum,
+        aliasCeiling
+      ),
+      subscriptionIdentifiersAvailable: asked.subscriptionIdentifiersAvailable ?? true
     }
     const { receiveMaximum, maximumQoS, retainAvailable, topicAliasMaximum } = this.capabilities
     // A value the protocol assumes anyway is sent only when the hook sent it.
@@ -1516,6 +1550,14 @@ export class MqttWire {
     if (this.state !== "connected") {
       return
     }
+    const identifier = packet.properties?.subscriptionIdentifier
+    if (identifier !== undefined && !this.capabilities.subscriptionIdentifiersAvailable) {
+      // §3.2.2.3.12
+      await this.handleProtocolError(
+        new ProtocolError("subscription identifier sent with none available", 0xa1)
+      )
+      return
+    }
     const allowed = await this.checkFilters(packet.subscriptions.map((s) => s.topicFilter))
     if (allowed === undefined) {
       return
@@ -1535,10 +1577,14 @@ export class MqttWire {
         return
       }
     }
-    await this.sendPacket({
-      ...suback,
-      reasonCodes: withRefusedFilters(allowed, suback.reasonCodes)
-    })
+    const reasonCodes = withRefusedFilters(allowed, suback.reasonCodes)
+    // Recorded first: a publish may go out while the SUBACK is being sent.
+    for (const [index, { topicFilter }] of packet.subscriptions.entries()) {
+      if (reasonCodes[index] < 0x80) {
+        this.subscriptionIds.granted(topicFilter, identifier)
+      }
+    }
+    await this.sendPacket({ ...suback, reasonCodes })
   }
 
   private async handleUnsubscribe(packet: UnsubscribePacket): Promise<void> {
@@ -1564,10 +1610,14 @@ export class MqttWire {
         return
       }
     }
-    await this.sendPacket({
-      ...unsuback,
-      reasonCodes: withRefusedFilters(allowed, unsuback.reasonCodes ?? [])
-    })
+    const reasonCodes = withRefusedFilters(allowed, unsuback.reasonCodes ?? [])
+    for (const [index, topicFilter] of packet.topicFilters.entries()) {
+      // A 3.1.1 hook may leave the codes out, since its UNSUBACK has none.
+      if ((reasonCodes[index] ?? 0x00) < 0x80) {
+        this.subscriptionIds.removed(topicFilter)
+      }
+    }
+    await this.sendPacket({ ...unsuback, reasonCodes })
   }
 
   private async handlePingreq(): Promise<void> {
@@ -1960,6 +2010,7 @@ export class MqttWire {
     this.framer.clear()
     this.arrivals.clear()
     this.topicAliases?.clear()
+    this.subscriptionIds.clear()
   }
 
   /**
