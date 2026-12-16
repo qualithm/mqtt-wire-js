@@ -31,6 +31,7 @@ import type {
   PubackPacket,
   PubAckProperties,
   PubcompPacket,
+  PublishDelivery,
   PublishPacket,
   PublishProperties,
   PubrecPacket,
@@ -301,7 +302,7 @@ export class ConnackBuilder {
   }
 
   /** Set maximum QoS */
-  maximumQoS(value: QoS): this {
+  maximumQoS(value: 0 | 1): this {
     this._properties = { ...this._properties, maximumQoS: value }
     return this
   }
@@ -469,18 +470,32 @@ export class PublishBuilder {
     return this
   }
 
-  /** Build the PUBLISH packet */
+  /**
+   * Build the PUBLISH packet. QoS 0 carries no packet identifier, so one set
+   * with `packetId()` is dropped there.
+   *
+   * @throws {Error} at QoS 1 or 2 when no packet identifier is set
+   */
   build(): PublishPacket {
     return {
       type: PacketType.PUBLISH,
       topic: this._topic,
-      qos: this._qos,
+      ...this.delivery(),
       retain: this._retain,
       dup: this._dup,
       payload: this._payload,
-      ...(this._packetId !== undefined && { packetId: this._packetId }),
       ...(this._properties !== undefined && { properties: this._properties })
     }
+  }
+
+  private delivery(): PublishDelivery {
+    if (this._qos === 0) {
+      return { qos: 0 }
+    }
+    if (this._packetId === undefined) {
+      throw new Error(`publish with qos ${String(this._qos)} requires a packet id`)
+    }
+    return { qos: this._qos, packetId: this._packetId }
   }
 }
 
