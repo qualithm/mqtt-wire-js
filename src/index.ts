@@ -23,6 +23,9 @@ export {
   PROTOCOL_LEVEL
 } from "./types.js"
 
+// Errors
+export { MqttWireError, type MqttWireErrorCode } from "./errors.js"
+
 // Reason codes
 export type {
   AuthReasonCode,
