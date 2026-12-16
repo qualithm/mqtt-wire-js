@@ -1,11 +1,15 @@
 /**
- * Fast-check arbitraries for MQTT packet fuzzing and property-based testing.
+ * Fast-check arbitraries for MQTT packet fuzzing and property-based testing,
+ * exported at `@qualithm/mqtt-wire/testing/generators`.
+ *
+ * They need `fast-check`, an optional peer dependency: install it alongside
+ * this package.
  *
  * @example
  * ```ts
  * import * as fc from "fast-check"
  * import { decodePacket, encodePacket } from "@qualithm/mqtt-wire"
- * import { arbPublishPacket } from "@qualithm/mqtt-wire/testing"
+ * import { arbPublishPacket } from "@qualithm/mqtt-wire/testing/generators"
  * import { expect } from "vitest"
  *
  * fc.assert(
