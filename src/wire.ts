@@ -18,6 +18,7 @@ import {
 } from "./packets/index.js"
 import type {
   ConnackPacket,
+  ConnackProperties,
   ConnectPacket,
   DisconnectPacket,
   MqttPacket,
@@ -206,9 +207,24 @@ const DELIVERED: HookContext = { signal: new AbortController().signal }
 /** The wire is always the server, so its packets keep the server's rules. */
 const SENT_BY_SERVER: EncodeOptions = { sender: "server" }
 
-/** Options with their defaults applied; `serverKeepAlive` has none. */
-type ResolvedWireOptions = Required<Omit<MqttWireOptions, "serverKeepAlive">> &
-  Pick<MqttWireOptions, "serverKeepAlive">
+/** What the server accepts from the client, as its CONNACK says (§3.2.2.3). */
+type ServerCapabilities = {
+  readonly receiveMaximum: number
+  readonly maximumQoS: QoS
+  readonly retainAvailable: boolean
+  readonly topicAliasMaximum: number
+}
+
+/** The lower of two QoS levels. */
+function lowerQoS(a: QoS, b: QoS): QoS {
+  return a < b ? a : b
+}
+
+type OptionWithoutDefault = "serverKeepAlive" | "topicAliasMaximum"
+
+/** Options with their defaults applied, but for the ones that have none. */
+type ResolvedWireOptions = Required<Omit<MqttWireOptions, OptionWithoutDefault>> &
+  Pick<MqttWireOptions, OptionWithoutDefault>
 
 /** Apply the defaults to `options`; an option set to undefined keeps its default. */
 function resolveOptions(options: MqttWireOptions): ResolvedWireOptions {
@@ -225,6 +241,8 @@ function resolveOptions(options: MqttWireOptions): ResolvedWireOptions {
       `serverKeepAlive must be an integer from 1 to 65535, got ${String(serverKeepAlive)}`
     )
   }
+  checkLimit("maximumPacketSize", resolved.maximumPacketSize, 1)
+  checkLimit("topicAliasMaximum", resolved.topicAliasMaximum ?? 0, 0)
   checkLimit("maximumUserProperties", resolved.maximumUserProperties, 0)
   checkLimit("maximumPropertyBytes", resolved.maximumPropertyBytes, 0)
   checkLimit("maximumSubscriptionsPerPacket", resolved.maximumSubscriptionsPerPacket, 1)
@@ -443,6 +461,8 @@ export class MqttWire {
   private receivesInFlight = 0
   /** The server's Receive Maximum for inbound publishes. */
   private readonly serverReceiveMaximum: number
+  /** What the server told this session's client it accepts; enforced on its publishes. */
+  private capabilities: ServerCapabilities
   /** Per-packet decode bounds from the options; every inbound packet is the client's. */
   private readonly decodeOptions: DecodeOptions
 
@@ -460,7 +480,7 @@ export class MqttWire {
    * @param hooks - Lifecycle hooks (onSend and onConnect are required)
    * @param options - Configuration options; one set to undefined keeps its default
    * @throws {RangeError} when `serverKeepAlive` isn't an integer from 1 to 65535, or a
-   *   `maximumUserProperties`, `maximumPropertyBytes` or `maximumSubscriptionsPerPacket` is
+   *   `maximumPacketSize`, `topicAliasMaximum`, `maximumUserProperties`, `maximumPropertyBytes` or `maximumSubscriptionsPerPacket` is
    *   out of range
    */
   constructor(hooks: LifecycleHooks, options: MqttWireOptions = {}) {
@@ -468,6 +488,7 @@ export class MqttWire {
     this.options = resolveOptions(options)
     this.framer = new StreamFramer(this.options.maximumPacketSize)
     this.serverReceiveMaximum = Math.max(1, Math.min(65535, this.options.receiveMaximum))
+    this.capabilities = this.optionCapabilities()
     this.decodeOptions = {
       sender: "client",
       maximumUserProperties: this.options.maximumUserProperties,
@@ -983,6 +1004,10 @@ export class MqttWire {
     }
 
     connack = this.applyServerKeepAlive(connack, packet.keepAlive)
+    connack = this.applyCapabilities(connack)
+    if (connack.reasonCode === 0x00 && this.protocolVersion === "5.0") {
+      connack = this.refuseWill(packet) ?? connack
+    }
 
     // Send CONNACK
     await this.sendConnack(connack)
@@ -1012,8 +1037,8 @@ export class MqttWire {
 
     // Initialize topic alias manager
     this.topicAliases = new TopicAliasManager(
-      this.clientTopicAliasMaximum, // client → server
-      this.options.topicAliasMaximum // server → client
+      this.clientTopicAliasMaximum, // server → client, as the client allows
+      this.capabilities.topicAliasMaximum // client → server, as the CONNACK allows
     )
 
     // Start keepalive timer
@@ -1052,6 +1077,77 @@ export class MqttWire {
       return connack
     }
     return { ...connack, properties: { ...connack.properties, serverKeepAlive: ceiling } }
+  }
+
+  /** The capabilities the options alone give. */
+  private optionCapabilities(): ServerCapabilities {
+    return {
+      receiveMaximum: this.serverReceiveMaximum,
+      maximumQoS: this.options.maximumQoS,
+      retainAvailable: this.options.retainAvailable,
+      topicAliasMaximum: Math.min(65535, this.options.topicAliasMaximum ?? 0)
+    }
+  }
+
+  /**
+   * Settle what this session accepts and return the CONNACK that tells the
+   * client. An option is a ceiling: `onConnect` may advertise less, and a
+   * higher value is lowered to it. An unset `topicAliasMaximum` sets no
+   * ceiling, so the hook's value stands. A 3.1.1 CONNACK carries none of this,
+   * so there the options hold alone.
+   */
+  private applyCapabilities(connack: ConnackPacket): ConnackPacket {
+    const limits = this.optionCapabilities()
+    this.capabilities = limits
+    if (this.protocolVersion !== "5.0" || connack.reasonCode !== 0x00) {
+      return connack
+    }
+    const asked = connack.properties ?? {}
+    const aliasCeiling =
+      this.options.topicAliasMaximum === undefined ? 65535 : limits.topicAliasMaximum
+    const maximumPacketSize = Math.min(
+      asked.maximumPacketSize ?? Number.POSITIVE_INFINITY,
+      this.options.maximumPacketSize
+    )
+    this.capabilities = {
+      receiveMaximum: Math.min(asked.receiveMaximum ?? 65535, limits.receiveMaximum),
+      maximumQoS: lowerQoS(asked.maximumQoS ?? 2, limits.maximumQoS),
+      retainAvailable: (asked.retainAvailable ?? true) && limits.retainAvailable,
+      topicAliasMaximum: Math.min(asked.topicAliasMaximum ?? limits.topicAliasMaximum, aliasCeiling)
+    }
+    const { receiveMaximum, maximumQoS, retainAvailable, topicAliasMaximum } = this.capabilities
+    // A value the protocol assumes anyway is sent only when the hook sent it.
+    const properties: ConnackProperties = {
+      ...asked,
+      ...((receiveMaximum !== 65535 || asked.receiveMaximum !== undefined) && { receiveMaximum }),
+      ...(maximumQoS !== 2 && { maximumQoS }),
+      ...((!retainAvailable || asked.retainAvailable !== undefined) && { retainAvailable }),
+      ...((topicAliasMaximum !== 0 || asked.topicAliasMaximum !== undefined) && {
+        topicAliasMaximum
+      }),
+      ...(maximumPacketSize < DEFAULT_WIRE_OPTIONS.maximumPacketSize && { maximumPacketSize })
+    }
+    return Object.keys(properties).length === 0 ? connack : { ...connack, properties }
+  }
+
+  /**
+   * The CONNACK refusing a will the server said it can't accept: one above its
+   * Maximum QoS [MQTT-3.2.2-12] or a retained one with Retain Available false
+   * [MQTT-3.2.2-13].
+   */
+  private refuseWill({ will }: ConnectPacket): ConnackPacket | undefined {
+    if (will === undefined) {
+      return undefined
+    }
+    const { maximumQoS, retainAvailable } = this.capabilities
+    const refused = { type: PacketType.CONNACK, sessionPresent: false } as const
+    if (will.qos > maximumQoS) {
+      return { ...refused, reasonCode: 0x9b }
+    }
+    if (will.retain && !retainAvailable) {
+      return { ...refused, reasonCode: 0x9a }
+    }
+    return undefined
   }
 
   /**
@@ -1097,12 +1193,21 @@ export class MqttWire {
       return // Ignore if not connected
     }
 
-    if (packet.qos > this.options.maximumQoS) {
+    const { maximumQoS, retainAvailable, receiveMaximum } = this.capabilities
+    // [MQTT-3.2.2-11]
+    if (packet.qos > maximumQoS) {
       await this.handleProtocolError(
         new ProtocolError(
-          `publish qos ${String(packet.qos)} exceeds maximum qos ${String(this.options.maximumQoS)}`,
+          `publish qos ${String(packet.qos)} exceeds maximum qos ${String(maximumQoS)}`,
           0x9b
         )
+      )
+      return
+    }
+    // [MQTT-3.2.2-14]
+    if (packet.retain && !retainAvailable) {
+      await this.handleProtocolError(
+        new ProtocolError("retained publish with retain not available", 0x9a)
       )
       return
     }
@@ -1145,9 +1250,9 @@ export class MqttWire {
       return
     }
 
-    if (this.inboundUnacknowledged + this.qosFlows.inboundCount >= this.serverReceiveMaximum) {
+    if (this.inboundUnacknowledged + this.qosFlows.inboundCount >= receiveMaximum) {
       await this.handleProtocolError(
-        new ProtocolError(`receive maximum ${String(this.serverReceiveMaximum)} exceeded`, 0x93)
+        new ProtocolError(`receive maximum ${String(receiveMaximum)} exceeded`, 0x93)
       )
       return
     }
@@ -1885,6 +1990,7 @@ export class MqttWire {
     this.qosFlows.setReceiveMaximum(DEFAULT_CLIENT_RECEIVE_MAXIMUM)
     this.clientTopicAliasMaximum = 0
     this.clientKeepAlive = 0
+    this.capabilities = this.optionCapabilities()
     this.pingWindowStart = 0
     this.pingsInWindow = 0
     this.connectReceived = false

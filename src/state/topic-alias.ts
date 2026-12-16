@@ -146,17 +146,17 @@ export type OutboundAliasResult = {
 /**
  * Manages topic aliases for both directions (outbound and inbound).
  *
- * - Outbound aliases: Client assigns aliases when publishing to server
- * - Inbound aliases: Server assigns aliases when publishing to client
+ * Directions are the server's, since `MqttWire` is one:
  *
- * Maximum values are negotiated during connection:
- * - Client's topicAliasMaximum in CONNECT → server's outbound limit
- * - Server's topicAliasMaximum in CONNACK → client's outbound limit
+ * - Outbound: server → client. The server assigns these aliases, up to the
+ *   Topic Alias Maximum in the client's CONNECT.
+ * - Inbound: client → server. The client assigns these, up to the Topic Alias
+ *   Maximum in the server's CONNACK.
  */
 export class TopicAliasManager {
-  /** Aliases for client → server (limited by CONNACK topicAliasMaximum) */
+  /** Aliases for server → client (limited by the CONNECT's topicAliasMaximum) */
   readonly outbound: TopicAliasMap
-  /** Aliases for server → client (limited by CONNECT topicAliasMaximum) */
+  /** Aliases for client → server (limited by the CONNACK's topicAliasMaximum) */
   readonly inbound: TopicAliasMap
 
   private readonly topicToOutboundAlias = new Map<string, number>()
@@ -165,8 +165,8 @@ export class TopicAliasManager {
   /**
    * Create a topic alias manager.
    *
-   * @param outboundMaximum - Maximum outbound alias (from CONNACK)
-   * @param inboundMaximum - Maximum inbound alias (from our CONNECT)
+   * @param outboundMaximum - Maximum outbound alias (from the client's CONNECT)
+   * @param inboundMaximum - Maximum inbound alias (from the server's CONNACK)
    */
   constructor(outboundMaximum = 0, inboundMaximum = 0) {
     this.outbound = new TopicAliasMap(outboundMaximum)

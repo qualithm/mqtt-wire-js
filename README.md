@@ -14,7 +14,8 @@ and manages per-connection protocol state.
 - **Protocol Support** — MQTT 3.1.1 and 5.0 with full packet type coverage
 - **Codec Utilities** — BinaryReader, BinaryWriter, StreamFramer for low-level protocol handling
 - **QoS Tracking** — QoSFlowTracker and PacketIdAllocator for reliable message delivery
-- **Topic Aliases** — TopicAliasManager for MQTT 5.0 topic alias negotiation
+- **Topic Aliases** — MQTT 5.0 topic aliases in both directions, within the limits each side
+  advertises
 - **Multi-runtime** — Works with Bun, Node.js 20+, and Deno
 
 ## Installation
@@ -180,26 +181,38 @@ filter.
 On MQTT 5.0 the packet your hook gets leaves the malformed filters out. Answer the ones in it, and
 the wire puts 0x8F in the others' places.
 
-### Limit inbound publishes
+### Server capabilities
 
-`receiveMaximum` caps the QoS 1 and QoS 2 publishes a client may leave unacknowledged: QoS 1
-messages awaiting PUBACK plus QoS 2 identifiers awaiting PUBREL. One more ends the session with
-DISCONNECT 0x93. `maximumQoS` refuses any PUBLISH above it with DISCONNECT 0x9B. Advertise the same
-values in the CONNACK so clients stay within them.
+These options say what the server accepts. The wire enforces each one, and advertises it in the MQTT
+5.0 CONNACK your `onConnect` accepts with, so you don't repeat it there:
+
+| Option              | CONNACK property    | A client over it gets                                |
+| ------------------- | ------------------- | ---------------------------------------------------- |
+| `receiveMaximum`    | Receive Maximum     | DISCONNECT 0x93                                      |
+| `maximumQoS`        | Maximum QoS         | DISCONNECT 0x9B, or a CONNACK with 0x9B for its will |
+| `retainAvailable`   | Retain Available    | DISCONNECT 0x9A, or a CONNACK with 0x9A for its will |
+| `topicAliasMaximum` | Topic Alias Maximum | DISCONNECT 0x94                                      |
+| `maximumPacketSize` | Maximum Packet Size | DISCONNECT 0x95                                      |
+
+`receiveMaximum` counts the QoS 1 and QoS 2 publishes a client may leave unacknowledged: QoS 1
+messages awaiting PUBACK plus QoS 2 identifiers awaiting PUBREL.
+
+Your `onConnect` can advertise less for one client, and the wire then holds that session to it. It
+can't advertise more: a higher value is lowered to the option. Two cases differ. A
+`topicAliasMaximum` you leave unset takes whatever `onConnect` advertises, and aliases are off when
+that is nothing. A smaller Maximum Packet Size is advertised but not enforced, so
+`maximumPacketSize` stays the limit that closes the connection.
+
+An MQTT 3.1.1 CONNACK can't carry any of this, so a 3.1.1 session is held to the options alone, and
+closes with no reason given when a client goes over one.
 
 ```ts
-const wire = new MqttWire(
-  {
-    ...hooks,
-    onConnect: () => ({
-      type: PacketType.CONNACK,
-      sessionPresent: false,
-      reasonCode: 0x00,
-      properties: { receiveMaximum: 32, maximumQoS: 1 }
-    })
-  },
-  { receiveMaximum: 32, maximumQoS: 1 }
-)
+const wire = new MqttWire(hooks, {
+  receiveMaximum: 32,
+  maximumQoS: 1,
+  retainAvailable: false,
+  topicAliasMaximum: 10
+})
 ```
 
 ### Bound decode memory

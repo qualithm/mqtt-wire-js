@@ -5241,3 +5241,204 @@ describe("MqttWire inbound topics", () => {
     })
   })
 })
+
+describe("MqttWire server capabilities", () => {
+  type Properties = NonNullable<ConnackPacket["properties"]>
+
+  /** Connect to a wire whose onConnect advertises `properties`. */
+  async function connected(
+    options: MqttWireOptions,
+    properties?: Properties,
+    connect: Partial<ConnectPacket> = {}
+  ): Promise<{
+    wire: MqttWire
+    advertised: Properties | undefined
+    sent: () => number[][]
+    onPublish: Mock
+  }> {
+    const onPublish = vi.fn()
+    const { wire, sentPackets } = createWire(
+      {
+        onPublish,
+        onConnect: () => ({
+          type: PacketType.CONNACK,
+          sessionPresent: false,
+          reasonCode: 0x00,
+          properties
+        })
+      },
+      options
+    )
+    await connectClient(wire, connect)
+    const connack = decodePacket(sentPackets[0], connect.protocolVersion ?? "5.0")
+    const packet = connack.ok ? (connack.value.packet as ConnackPacket) : undefined
+    return {
+      wire,
+      advertised: packet?.properties,
+      sent: () => sentPackets.slice(1).map((bytes) => [...bytes]),
+      onPublish
+    }
+  }
+
+  function publishing(fields: Partial<PublishPacket> = {}): PublishPacket {
+    return {
+      type: PacketType.PUBLISH,
+      topic: "t",
+      qos: 0,
+      retain: false,
+      dup: false,
+      payload: new Uint8Array([1]),
+      ...fields
+    } as PublishPacket
+  }
+
+  const ALL = {
+    receiveMaximum: 10,
+    maximumQoS: 1,
+    retainAvailable: false,
+    topicAliasMaximum: 5,
+    maximumPacketSize: 1000
+  } as const
+
+  it("advertises every option that limits the client", async () => {
+    expect((await connected(ALL)).advertised).toEqual(ALL)
+  })
+
+  it("advertises nothing for the defaults, and keeps what the hook sent", async () => {
+    expect((await connected({})).advertised).toBeUndefined()
+    const hook = { receiveMaximum: 65535, retainAvailable: true, topicAliasMaximum: 0 }
+    expect((await connected({}, { ...hook, reasonString: "hi" })).advertised).toEqual({
+      ...hook,
+      reasonString: "hi"
+    })
+  })
+
+  it("lets the hook advertise less, but no more than an option", async () => {
+    const less = {
+      receiveMaximum: 2,
+      maximumQoS: 0,
+      retainAvailable: false,
+      topicAliasMaximum: 1,
+      maximumPacketSize: 100
+    } as const
+    expect((await connected(ALL, less)).advertised).toEqual(less)
+
+    const more = {
+      receiveMaximum: 20,
+      retainAvailable: true,
+      topicAliasMaximum: 50,
+      maximumPacketSize: 10_000
+    }
+    expect((await connected(ALL, more)).advertised).toEqual(ALL)
+  })
+
+  it("leaves a refusing CONNACK and a 3.1.1 one alone", async () => {
+    const { wire, sentPackets } = createWire(
+      { onConnect: () => ({ type: PacketType.CONNACK, sessionPresent: false, reasonCode: 0x87 }) },
+      ALL
+    )
+    await connectClient(wire)
+    expect([...sentPackets[0]]).toEqual([0x20, 0x03, 0x00, 0x87, 0x00])
+
+    const old = await connected(ALL, { maximumQoS: 0 }, { protocolVersion: "3.1.1" })
+    expect(old.advertised).toBeUndefined()
+    await receivePacket(old.wire, publishing({ qos: 1, packetId: 1 }), "3.1.1")
+    expect(old.wire.isConnected).toBe(true)
+    await receivePacket(old.wire, publishing({ retain: true }), "3.1.1")
+    expect(old.wire.connectionState).toBe("disconnected")
+  })
+
+  it("accepts an alias advertised only in the CONNACK", async () => {
+    const { wire, onPublish } = await connected({}, { topicAliasMaximum: 5 })
+    await receivePacket(wire, publishing({ topic: "a/b", properties: { topicAlias: 1 } }))
+    await receivePacket(wire, publishing({ topic: "", properties: { topicAlias: 1 } }))
+
+    expect(wire.isConnected).toBe(true)
+    expect(onPublish.mock.calls.map(([packet]) => (packet as PublishPacket).topic)).toEqual([
+      "a/b",
+      "a/b"
+    ])
+  })
+
+  it.each([
+    ["QoS above Maximum QoS", { maximumQoS: 1 } as const, { qos: 2, packetId: 1 } as const, 0x9b],
+    ["a retained message", { retainAvailable: false }, { retain: true }, 0x9a],
+    [
+      "an alias above the maximum",
+      { topicAliasMaximum: 1 },
+      { properties: { topicAlias: 2 } },
+      0x94
+    ]
+  ])("ends the session for %s, from the hook or the option", async (_name, limit, fields, code) => {
+    for (const [options, properties] of [
+      [limit, undefined],
+      [{}, limit]
+    ] as const) {
+      const { wire, sent, onPublish } = await connected(options, properties)
+      await receivePacket(wire, publishing(fields))
+      expect(onPublish).not.toHaveBeenCalled()
+      expect(sent()).toEqual([[0xe0, 0x01, code]])
+    }
+  })
+
+  it("enforces a Receive Maximum the hook advertised", async () => {
+    const { wire, sent } = await connected({}, { receiveMaximum: 1 })
+    await receivePacket(wire, publishing({ qos: 2, packetId: 1 }))
+    await receivePacket(wire, publishing({ qos: 2, packetId: 2 }))
+    expect(sent()).toEqual([
+      [0x50, 0x02, 0x00, 0x01],
+      [0xe0, 0x01, 0x93]
+    ])
+  })
+
+  it("accepts a packet over a smaller Maximum Packet Size the hook advertised", async () => {
+    const { wire, onPublish } = await connected(
+      { maximumPacketSize: 1000 },
+      { maximumPacketSize: 50 }
+    )
+    await receivePacket(wire, publishing({ payload: new Uint8Array(200) }))
+    expect(onPublish).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    [{ maximumQoS: 1 } as const, { qos: 2 } as const, 0x9b],
+    [{ retainAvailable: false }, { retain: true }, 0x9a]
+  ])("refuses a will over %j with its code", async (limit, fields, code) => {
+    const will = {
+      topic: "t",
+      payload: new Uint8Array(),
+      qos: 0,
+      retain: false,
+      ...fields
+    } as const
+    const { wire, sentPackets } = createWire({}, limit)
+    await connectClient(wire, { will })
+    expect(sentPackets.map((bytes) => [...bytes])).toEqual([[0x20, 0x03, 0x00, code, 0x00]])
+    expect(wire.connectionState).toBe("disconnected")
+  })
+
+  it("forgets a hook's values on reset()", async () => {
+    let properties: Properties | undefined = { maximumQoS: 0 }
+    const { wire } = createWire({
+      onConnect: () => ({
+        type: PacketType.CONNACK,
+        sessionPresent: false,
+        reasonCode: 0x00,
+        properties
+      })
+    })
+    await connectClient(wire)
+    wire.reset()
+    properties = undefined
+    await connectClient(wire)
+    await receivePacket(wire, publishing({ qos: 1, packetId: 1 }))
+    expect(wire.isConnected).toBe(true)
+  })
+
+  it.each([{ topicAliasMaximum: -1 }, { topicAliasMaximum: 1.5 }, { maximumPacketSize: 0 }])(
+    "refuses the option %j",
+    (options) => {
+      expect(() => createWire({}, options)).toThrow(RangeError)
+    }
+  )
+})
