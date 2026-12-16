@@ -420,14 +420,42 @@ unacknowledged messages, or `PacketTooLargeError` when the PUBLISH is over its M
 Any other packet over that size drops its Reason String and User Properties; one that still doesn't
 fit ends the session like a hook error, with `PacketTooLargeError`.
 
+Every error the wire throws or reports is an `MqttWireError`, unless your own hook threw it. Branch
+on its `code`: the codes are stable, and messages may change in any release.
+
+| Code                           | When                                                             | What to do                                        |
+| ------------------------------ | ---------------------------------------------------------------- | ------------------------------------------------- |
+| `NOT_CONNECTED`                | The session isn't connected (`StateError`)                       | Wait for the client to connect                    |
+| `RECEIVE_MAXIMUM_EXCEEDED`     | The client holds its Receive Maximum of unacknowledged messages  | Retry once a PUBACK or PUBCOMP frees a slot       |
+| `MAXIMUM_PACKET_SIZE_EXCEEDED` | A packet is over the client's Maximum Packet Size                | Send less; `size` and `limit` say how much        |
+| `PACKET_ID_EXHAUSTED`          | All 65535 packet identifiers are in use                          | End the session; the client isn't answering       |
+| `INVALID_TOPIC`                | A topic name or filter breaks the topic rules                    | Fix the topic; from a client, it ends the session |
+| `INVALID_PACKET`               | A packet, or a hook's answer, breaks a rule for its sender       | Fix the caller                                    |
+| `VALUE_OUT_OF_RANGE`           | A number its field can't carry                                   | Fix the caller                                    |
+| `STRING_TOO_LONG`              | A string over 65,535 bytes                                       | Fix the caller                                    |
+| `BINARY_TOO_LONG`              | Binary data over 65,535 bytes                                    | Fix the caller                                    |
+| `PROTOCOL_ERROR`               | The client broke a rule of the protocol; `reasonCode` says which | None: the session has ended                       |
+| `TOPIC_ALIAS_INVALID`          | The client used a topic alias that is out of range or unknown    | None: the session has ended                       |
+| `CONNECTION_REFUSED`           | Your `onConnect` refused the client                              | None: the session has ended                       |
+| `PUBLISH_REFUSED`              | Your `onPublish` refused an MQTT 3.1.1 publish                   | None: the client resends when it reconnects       |
+| `CONNECT_TIMEOUT`              | No CONNECT was accepted in time                                  | None: the session has ended                       |
+| `KEEP_ALIVE_TIMEOUT`           | The client went silent                                           | None: the session has ended                       |
+| `SESSION_TAKEN_OVER`           | `takeover()` ended the session                                   | None: the new connection carries on               |
+
+A client's bytes that don't decode end the session with a `ProtocolError` whose code is the
+decoder's: `MALFORMED_PACKET`, `MALFORMED_VARINT`, `MALFORMED_UTF8`, `INVALID_PROPERTY_ID`,
+`PROTOCOL_ERROR`, `UNSUPPORTED_PROTOCOL_VERSION`, `PACKET_TOO_LARGE`, `PROPERTIES_TOO_LARGE` or
+`QUOTA_EXCEEDED`. `decodePacket` returns the same codes in its Result, and `INCOMPLETE` when it
+needs more bytes. `encodePacket` and the codec functions throw an `EncodeError`, a `RangeError` that
+carries one of the encode codes above; the wire rethrows it as an `MqttWireError` with the same
+code.
+
 ```ts
 import {
   decodeVariableByteInteger,
   MqttWire,
-  PacketTooLargeError,
+  MqttWireError,
   ProtocolError,
-  ReceiveMaximumExceededError,
-  StateError,
   type DecodeResult,
   type VarintDecodeValue
 } from "@qualithm/mqtt-wire"
@@ -442,8 +470,8 @@ const wire = new MqttWire({
   }),
 
   onError: (error) => {
-    // A ProtocolError carries an MQTT reason code. Errors from decoding inbound
-    // bytes also carry a stable code: an oversized frame has code
+    // A ProtocolError carries an MQTT reason code as well as its code. For
+    // bytes that don't decode: an oversized frame has code
     // "PACKET_TOO_LARGE" and reason 0x95, a packet over a decode limit has
     // "PROPERTIES_TOO_LARGE" (0x95) or "QUOTA_EXCEEDED" (0x97), bytes the
     // protocol doesn't allow there have "PROTOCOL_ERROR" (0x82), and other
@@ -470,19 +498,24 @@ socket.on("data", (chunk: Buffer) => {
   })
 })
 
-// publish() throws StateError when called in the wrong state, and sends
-// nothing when the message breaks a limit the client set in CONNECT
+// publish() sends nothing when it throws
 try {
   await wire.publish("topic", payload, { qos: 1 })
 } catch (error) {
-  if (error instanceof StateError) {
-    console.error(`state error: ${error.message}`, { state: error.state })
-  } else if (error instanceof ReceiveMaximumExceededError) {
-    // The client holds its Receive Maximum of unacknowledged QoS 1 and 2
-    // messages; retry after a PUBACK or PUBCOMP frees a slot
-  } else if (error instanceof PacketTooLargeError) {
-    // The encoded PUBLISH is over the client's Maximum Packet Size
-    console.error(error.message, { size: error.size, limit: error.limit })
+  if (!(error instanceof MqttWireError)) {
+    throw error // your own onSend threw it
+  }
+  switch (error.code) {
+    case "RECEIVE_MAXIMUM_EXCEEDED":
+      // Transient: retry after a PUBACK or PUBCOMP frees a slot
+      break
+    case "NOT_CONNECTED":
+    case "PACKET_ID_EXHAUSTED":
+      // This session can't take the message
+      break
+    default:
+      // The message itself is wrong, so a retry fails the same way
+      console.error(`${error.code}: ${error.message}`)
   }
 }
 
