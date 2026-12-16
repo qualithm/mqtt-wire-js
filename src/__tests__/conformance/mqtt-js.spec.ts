@@ -10,6 +10,7 @@
 import mqtt, { type MqttClient } from "mqtt"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 
+import { SessionTakenOverError } from "../../wire.js"
 import { TestServer } from "./test-server.js"
 
 describe("mqtt.js conformance", () => {
@@ -68,6 +69,51 @@ describe("mqtt.js conformance", () => {
         expect(connectEvent.packet.protocolVersion).toBe("3.1.1")
       }
     })
+
+    it.each([
+      [5, 0x8e],
+      [4, undefined]
+    ] as const)(
+      "disconnects the existing client when its client ID connects again (level %i) [MQTT-3.1.4-3]",
+      async (protocolVersion, reasonCode) => {
+        const options = { clientId: "same-id", protocolVersion, reconnectPeriod: 0 }
+        const first = mqtt.connect(server.url, options)
+        let disconnectCode: number | undefined
+        first.on("disconnect", (packet) => {
+          disconnectCode = packet.reasonCode
+        })
+        const firstClosed = new Promise<void>((resolve) => first.once("close", resolve))
+        await new Promise<void>((resolve) =>
+          first.once("connect", () => {
+            resolve()
+          })
+        )
+
+        client = mqtt.connect(server.url, options)
+        await new Promise<void>((resolve) =>
+          client!.once("connect", () => {
+            resolve()
+          })
+        )
+        await firstClosed
+
+        expect(disconnectCode).toBe(reasonCode)
+        expect(first.connected).toBe(false)
+        expect(client.connected).toBe(true)
+        expect(server.events.filter((event) => event.type === "disconnect")).toEqual([
+          { type: "disconnect", clientId: "same-id", reason: expect.any(SessionTakenOverError) }
+        ])
+
+        // The client ID now names the second connection alone
+        const received = new Promise<string>((resolve) =>
+          client!.once("message", (topic) => {
+            resolve(topic)
+          })
+        )
+        await server.serverPublish("same-id", "command", "x")
+        expect(await received).toBe("command")
+      }
+    )
 
     it("generates client ID if not provided", async () => {
       client = mqtt.connect(server.url, {

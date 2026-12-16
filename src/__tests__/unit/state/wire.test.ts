@@ -31,6 +31,7 @@ import {
   PacketTooLargeError,
   ProtocolError,
   ReceiveMaximumExceededError,
+  SessionTakenOverError,
   StateError
 } from "../../../wire.js"
 
@@ -5563,5 +5564,68 @@ describe("MqttWire Subscription Identifiers [MQTT-3.3.4-3]", () => {
     wire.reset()
     await connectClient(wire)
     expect(await publish("a")).toBeUndefined()
+  })
+})
+
+describe("MqttWire takeover() [MQTT-3.1.4-3]", () => {
+  it.each([
+    ["5.0", [[0xe0, 0x01, 0x8e]]],
+    ["3.1.1", []]
+  ] as const)("ends a %s session with a takeover cause", async (protocolVersion, sent) => {
+    const onDisconnect = vi.fn()
+    const onError = vi.fn()
+    const { wire, sentPackets } = createWire({ onDisconnect, onError })
+    await connectClient(wire, { protocolVersion })
+    sentPackets.length = 0
+
+    await wire.takeover()
+
+    expect(sentPackets.map((bytes) => [...bytes])).toEqual(sent)
+    expect(wire.connectionState).toBe("disconnected")
+    expect(onDisconnect).toHaveBeenCalledTimes(1)
+    expect(onDisconnect).toHaveBeenCalledWith(undefined, expect.any(SessionTakenOverError))
+    expect((onDisconnect.mock.calls[0][1] as SessionTakenOverError).reasonCode).toBe(0x8e)
+    expect(onError).not.toHaveBeenCalled()
+
+    await wire.takeover()
+    expect(onDisconnect).toHaveBeenCalledTimes(1)
+  })
+
+  it("ends a session whose onConnect is still running, which then sends no CONNACK", async () => {
+    const onDisconnect = vi.fn()
+    let accept: (connack: ConnackPacket) => void = () => undefined
+    const { wire, sentPackets } = createWire({
+      onDisconnect,
+      onConnect: async () =>
+        new Promise((resolve) => {
+          accept = resolve
+        })
+    })
+    const connecting = connectClient(wire)
+    await wire.takeover()
+    accept({ type: PacketType.CONNACK, sessionPresent: false, reasonCode: 0x00 })
+    await connecting
+
+    expect(sentPackets).toEqual([])
+    expect(wire.isConnected).toBe(false)
+    expect(onDisconnect).toHaveBeenCalledWith(undefined, expect.any(SessionTakenOverError))
+  })
+
+  it("waits no longer than closeTimeoutMs for a half-open connection", async () => {
+    let stalled = false
+    const { wire } = createWire(
+      {
+        onSend: async () => {
+          if (stalled) {
+            await new Promise(() => undefined)
+          }
+        }
+      },
+      { closeTimeoutMs: 10 }
+    )
+    await connectClient(wire)
+    stalled = true
+    await wire.takeover()
+    expect(wire.connectionState).toBe("disconnected")
   })
 })

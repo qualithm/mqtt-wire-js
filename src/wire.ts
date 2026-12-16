@@ -142,6 +142,17 @@ export class ConnectTimeoutError extends ProtocolError {
 }
 
 /**
+ * Why a session that `takeover()` ended is over: the same client ID connected
+ * again. `onDisconnect` gets it as its reason.
+ */
+export class SessionTakenOverError extends ProtocolError {
+  constructor() {
+    super("session taken over", 0x8e)
+    this.name = "SessionTakenOverError"
+  }
+}
+
+/**
  * Error thrown when a packet for the client would exceed the Maximum Packet
  * Size it sent in CONNECT. Nothing is sent [MQTT-3.1.2-24].
  */
@@ -840,24 +851,48 @@ export class MqttWire {
     reasonCode: DisconnectReasonCode = 0x00,
     properties?: DisconnectPacket["properties"]
   ): Promise<void> {
+    const packet: DisconnectPacket = { type: PacketType.DISCONNECT, reasonCode, properties }
+    // Refuse a bad argument here, before the close starts: sendFinal drops errors.
+    encodePacket(packet, this.protocolVersion, SENT_BY_SERVER)
+    await this.closeLocally(packet)
+  }
+
+  /**
+   * End this session because its client ID has connected on another wire.
+   *
+   * A server must disconnect the existing client before it accepts the new one
+   * [MQTT-3.1.4-3], and only it sees both connections: call this on the older
+   * wire from the newer one's `onConnect`, and await it before you return the
+   * CONNACK. Sends DISCONNECT 0x8E (Session taken over) on MQTT 5.0 and nothing
+   * on 3.1.1, then runs `onDisconnect` with a `SessionTakenOverError`. The
+   * client didn't send DISCONNECT, so publish its will there as for any other
+   * lost connection. Waits at most `closeTimeoutMs` for `onSend`, so a
+   * half-open connection can't hold up the new one. Safe to call in any state;
+   * a session already ending is left to finish.
+   */
+  async takeover(): Promise<void> {
+    await this.closeLocally(
+      { type: PacketType.DISCONNECT, reasonCode: 0x8e },
+      new SessionTakenOverError()
+    )
+  }
+
+  /** End the session from this side, sending `packet` if it is connected on 5.0. */
+  private async closeLocally(packet: DisconnectPacket, reason?: Error): Promise<void> {
     if (this.closing) {
       // An error or an earlier disconnect() is already ending the session.
       return
     }
     if (this.state !== "connected") {
-      await this.endSession()
+      await this.endSession(undefined, reason)
       return
     }
-    const packet: DisconnectPacket = { type: PacketType.DISCONNECT, reasonCode, properties }
-    // Refuse a bad argument here, before the close starts: sendFinal drops errors.
-    encodePacket(packet, this.protocolVersion, SENT_BY_SERVER)
     this.closing = true
     this.hookAbort.abort()
     this.stopKeepalive()
     this.state = "disconnecting"
     const { generation } = this
 
-    // MQTT 5.0: Send DISCONNECT packet
     if (this.protocolVersion === "5.0") {
       await this.sendFinal(packet)
     }
@@ -866,7 +901,7 @@ export class MqttWire {
       // reset() ended this session while the DISCONNECT was in flight.
       return
     }
-    await this.endSession()
+    await this.endSession(undefined, reason)
   }
 
   // ---------------------------------------------------------------------------
