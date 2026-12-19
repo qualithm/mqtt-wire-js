@@ -83,6 +83,35 @@ describe("PacketIdAllocator", () => {
       expect(allocator.count).toBe(1) // Only 100 is valid
       expect(allocator.isInUse(100)).toBe(true)
     })
+
+    it("ignores fractional and non-finite IDs", () => {
+      const allocator = new PacketIdAllocator()
+      allocator.restore([1.5, 99.9, Number.NaN, Number.POSITIVE_INFINITY, 7])
+      expect([...allocator.getInUse()]).toEqual([7])
+    })
+
+    it("replaces earlier allocations rather than merging with them", () => {
+      const allocator = new PacketIdAllocator()
+      allocator.allocate()
+      allocator.allocate()
+      allocator.allocate()
+      allocator.restore([2])
+      expect([...allocator.getInUse()]).toEqual([2])
+      expect(allocator.allocate()).toBe(1)
+      expect(allocator.allocate()).toBe(3)
+    })
+
+    it("allocates every other ID after a restore, then is exhausted", () => {
+      const allocator = new PacketIdAllocator()
+      allocator.restore([1, 100, 65535])
+      const allocated = new Set<number>()
+      for (let i = 0; i < 65535 - 3; i++) {
+        allocated.add(allocator.allocate())
+      }
+      expect(allocated.size).toBe(65535 - 3)
+      expect(allocated.has(1) || allocated.has(100) || allocated.has(65535)).toBe(false)
+      expect(() => allocator.allocate()).toThrow(PacketIdExhaustedError)
+    })
   })
 
   describe("reset", () => {
@@ -114,6 +143,15 @@ describe("PacketIdAllocator", () => {
       const allocator = new PacketIdAllocator()
       const inUse = allocator.getInUse()
       expect(inUse.size).toBe(0)
+    })
+
+    it("returns a copy that later allocations and releases leave unchanged", () => {
+      const allocator = new PacketIdAllocator()
+      const first = allocator.allocate()
+      const inUse = allocator.getInUse()
+      allocator.allocate()
+      allocator.release(first)
+      expect([...inUse]).toEqual([first])
     })
 
     it("reflects releases", () => {

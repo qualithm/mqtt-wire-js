@@ -99,19 +99,26 @@ export class PacketIdAllocator {
 
   /**
    * Get all in-use packet IDs (for session persistence).
+   *
+   * @returns A copy of the in-use IDs, which later allocations and releases leave unchanged
    */
   getInUse(): ReadonlySet<number> {
-    return this.inUse
+    return new Set(this.inUse)
   }
 
   /**
    * Restore in-use IDs (for session restoration).
    *
-   * @param ids - Set of packet IDs to mark as in-use
+   * Replaces the allocator's state: every ID allocated before is released, allocation starts
+   * again from the lowest free ID, and only the given IDs are in use. Values that are not
+   * integers from 1 to 65535 are ignored.
+   *
+   * @param ids - Packet IDs to mark as in-use
    */
   restore(ids: Iterable<number>): void {
+    this.reset()
     for (const id of ids) {
-      if (id >= MIN_PACKET_ID && id <= MAX_PACKET_ID) {
+      if (Number.isInteger(id) && id >= MIN_PACKET_ID && id <= MAX_PACKET_ID) {
         this.inUse.add(id)
       }
     }
