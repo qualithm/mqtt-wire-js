@@ -1,6 +1,6 @@
 {
   "name": "@qualithm/mqtt-wire",
-  "version": "0.15.0",
+  "version": "0.15.1",
   "description": "Server-side MQTT protocol codec and connection state machine for JavaScript and TypeScript runtimes.",
   "private": false,
   "type": "module",
@@ -22,7 +22,7 @@
     "type": "git",
     "url": "git+https://github.com/qualithm/mqtt-wire-js.git"
   },
-  "homepage": "https://github.com/qualithm/mqtt-wire-js#readme",
+  "homepage": "https://qualithm.github.io/mqtt-wire-js/",
   "bugs": {
     "url": "https://github.com/qualithm/mqtt-wire-js/issues"
   },

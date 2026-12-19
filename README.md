@@ -584,7 +584,9 @@ import { arbMqttPacketFor } from "@qualithm/mqtt-wire/testing/generators"
 
 ## API Reference
 
-Full API documentation is generated with [TypeDoc](https://typedoc.org/):
+The API reference for the latest release is at
+[qualithm.github.io/mqtt-wire-js](https://qualithm.github.io/mqtt-wire-js/). To build it from a
+checkout with [TypeDoc](https://typedoc.org/):
 
 ```bash
 bun run docs
