@@ -614,6 +614,40 @@ describe("MqttWire (Server-Side)", () => {
       expect(sentPackets.length).toBe(initialPackets + 1)
     })
 
+    it("never sets DUP on a QoS 0 or a first QoS 1 or 2 send [MQTT-3.3.1-2]", async () => {
+      const { wire, sentPackets } = createWire()
+      await connectClient(wire)
+      const before = sentPackets.length
+
+      for (const qos of [0, 1, 2] as const) {
+        await wire.publish("test/topic", new Uint8Array([1]), { qos })
+      }
+
+      const firstBytes = sentPackets.slice(before).map((packet) => packet[0] & 0x08)
+      expect(firstBytes).toEqual([0, 0, 0])
+    })
+
+    it("drops a caller's topic alias when the client allows none", async () => {
+      const { wire, sentPackets } = createWire()
+      await connectClient(wire)
+      const before = sentPackets.length
+
+      await wire.publish("test/topic", new Uint8Array([1]), {
+        properties: { topicAlias: 9, contentType: "text/plain" }
+      })
+
+      const sent = decodePacket(sentPackets[before], "5.0")
+      const packet = sent.ok ? sent.value.packet : undefined
+      expect(packet).toMatchObject({
+        type: PacketType.PUBLISH,
+        topic: "test/topic",
+        properties: { contentType: "text/plain" }
+      })
+      expect(packet?.type === PacketType.PUBLISH && packet.properties).not.toHaveProperty(
+        "topicAlias"
+      )
+    })
+
     it("throws StateError when not connected", async () => {
       const { wire } = createWire()
 
