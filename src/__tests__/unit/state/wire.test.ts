@@ -4933,10 +4933,12 @@ describe("MqttWire CONNECTs that don't decode", () => {
     expect(error).toMatchObject({ reasonCode: 0x81, code: "MALFORMED_PACKET" })
   })
 
-  it("answers a 5.0 CONNECT that breaks the protocol with a 5.0 CONNACK 0x82", async () => {
-    // Receive Maximum 0
+  it.each([
+    ["Receive Maximum 0", [0x03, 0x21, 0x00, 0x00]],
+    ["Maximum Packet Size 0", [0x05, 0x27, 0x00, 0x00, 0x00, 0x00]]
+  ])("answers a 5.0 CONNECT with %s with a 5.0 CONNACK 0x82", async (_name, properties) => {
     const { sent, error } = await refused(
-      connectBytes(...MQTT, 0x05, 0x02, 0x00, 0x3c, 0x03, 0x21, 0x00, 0x00, 0x00, 0x01, 0x63)
+      connectBytes(...MQTT, 0x05, 0x02, 0x00, 0x3c, ...properties, 0x00, 0x01, 0x63)
     )
     expect(sent).toEqual([[0x20, 0x03, 0x00, 0x82, 0x00]])
     expect(error).toMatchObject({ reasonCode: 0x82, code: "PROTOCOL_ERROR" })
