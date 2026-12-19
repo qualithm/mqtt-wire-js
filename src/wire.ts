@@ -813,7 +813,6 @@ export class MqttWire {
     options: {
       qos?: QoS
       retain?: boolean
-      dup?: boolean
       properties?: PublishPacket["properties"]
     } = {}
   ): Promise<number | undefined> {
@@ -848,7 +847,8 @@ export class MqttWire {
       type: PacketType.PUBLISH,
       topic: resolvedTopic,
       retain: options.retain ?? false,
-      dup: options.dup ?? false,
+      // Every publish is a first send under a fresh packet ID, never a resend.
+      dup: false,
       payload,
       properties: this.publishProperties(topic, topicAlias, options.properties)
     }
@@ -876,12 +876,17 @@ export class MqttWire {
     return outbound.packetId
   }
 
-  /** The caller's properties with the topic alias and Subscription Identifiers added. */
+  /**
+   * The caller's properties with the topic alias and Subscription Identifiers added. The wire owns
+   * topic aliases, so a caller's `topicAlias` is dropped.
+   */
   private publishProperties(
     topic: string,
     topicAlias: number | undefined,
-    given: PublishPacket["properties"]
+    caller: PublishPacket["properties"]
   ): PublishPacket["properties"] {
+    const { topicAlias: _callerAlias, ...rest } = caller ?? {}
+    const given = caller === undefined ? undefined : rest
     const subscriptionIdentifiers =
       this.protocolVersion === "5.0" && given?.subscriptionIdentifiers === undefined
         ? this.subscriptionIds.matching(topic)
