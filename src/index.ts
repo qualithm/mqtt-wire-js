@@ -137,7 +137,7 @@ export type {
   WillMessage,
   WillProperties
 } from "./packets/index.js"
-export { decodePacket, encodePacket } from "./packets/index.js"
+export { decodePacket, defaultConnackReturnCode311, encodePacket } from "./packets/index.js"
 
 // Topic utilities
 export type { SharedSubscription } from "./topic.js"

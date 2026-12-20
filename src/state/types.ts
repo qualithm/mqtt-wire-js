@@ -185,6 +185,13 @@ export type HookContext = {
  * wire can't see any connection but its own.
  * Throw an error to reject the connection. A CONNACK the specification forbids,
  * such as one with a reason code CONNACK doesn't define, rejects it the same way.
+ * A thrown `ProtocolError` refuses with its reason code; any other throw refuses
+ * with 0x80.
+ *
+ * On MQTT 3.1.1 a refusal's 5.0 reason code becomes a return code by
+ * `defaultConnackReturnCode311`: 0x84 is 1, 0x85 is 2, 0x86 is 4, 0x87, 0x8A
+ * and 0x8C are 5, and every other code, 0x80 included, is 3 (server
+ * unavailable). Set `connackReturnCode311` to choose another.
  */
 export type OnConnectHook = (
   packet: ConnectPacket,
@@ -367,6 +374,15 @@ export type MqttWireOptions = {
    */
   readonly assignClientId?: () => string
   /**
+   * Choose the 3.1.1 return code, from 1 to 5, for a refusal: called with the
+   * refusing CONNACK's 5.0 reason code, which is 0x80 when `onConnect` threw
+   * anything but a `ProtocolError`. Left unset, or for any other value, the
+   * wire uses `defaultConnackReturnCode311`, which sends 3 (server
+   * unavailable) for every code with no 3.1.1 equivalent. MQTT 5.0 sessions
+   * are unaffected.
+   */
+  readonly connackReturnCode311?: (reasonCode: number) => number
+  /**
    * The most topic aliases the server assigns to its own PUBLISHes, below the
    * Topic Alias Maximum in the client's CONNECT. When every one is in use, the
    * least recently used is reassigned and sent with its new topic. A
@@ -531,7 +547,10 @@ export type SessionExpiryKeeper = "none" | "consumer"
  * have none: leaving one unset has a meaning of its own.
  */
 export const DEFAULT_WIRE_OPTIONS: Required<
-  Omit<MqttWireOptions, "serverKeepAlive" | "topicAliasMaximum" | "assignClientId">
+  Omit<
+    MqttWireOptions,
+    "serverKeepAlive" | "topicAliasMaximum" | "assignClientId" | "connackReturnCode311"
+  >
 > = {
   maximumPacketSize: DEFAULT_MAXIMUM_PACKET_SIZE,
   maximumQueuedBytes: 16 * 1024 * 1024,
