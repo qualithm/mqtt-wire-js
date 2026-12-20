@@ -138,6 +138,31 @@ describe("TopicAliasManager", () => {
     })
   })
 
+  describe("releaseOutbound", () => {
+    it("frees the last alias assigned, so the topic gets it again with its name", () => {
+      const manager = new TopicAliasManager(10, 0)
+      manager.getOrAssignOutbound("a")
+      manager.releaseOutbound("a", 1)
+      expect(manager.getOrAssignOutbound("a")).toEqual({ alias: 1, sendTopic: true })
+    })
+
+    it("unmaps an earlier alias without reusing its slot", () => {
+      const manager = new TopicAliasManager(10, 0)
+      manager.getOrAssignOutbound("a")
+      manager.getOrAssignOutbound("b")
+      manager.releaseOutbound("a", 1)
+      expect(manager.getOrAssignOutbound("a")).toEqual({ alias: 3, sendTopic: true })
+      expect(manager.getOrAssignOutbound("b")).toEqual({ alias: 2, sendTopic: false })
+    })
+
+    it("leaves a topic that maps to another alias alone", () => {
+      const manager = new TopicAliasManager(10, 0)
+      manager.getOrAssignOutbound("a")
+      manager.releaseOutbound("a", 2)
+      expect(manager.getOrAssignOutbound("a")).toEqual({ alias: 1, sendTopic: false })
+    })
+  })
+
   describe("getOrAssignOutbound", () => {
     it("returns undefined when aliases disabled", () => {
       const manager = new TopicAliasManager(0, 0)
