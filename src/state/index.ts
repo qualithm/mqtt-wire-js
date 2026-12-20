@@ -28,8 +28,8 @@ export type {
   QoS2InboundState,
   QoS2OutboundFlow,
   QoS2OutboundState,
-  QoSFlow
-} from "./types.js"
+  QoSFlow,
+  SessionExpiryKeeper} from "./types.js"
 export { DEFAULT_WIRE_OPTIONS } from "./types.js"
 
 // Packet ID allocator

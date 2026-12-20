@@ -183,8 +183,8 @@ export type {
   QoS2InboundState,
   QoS2OutboundFlow,
   QoS2OutboundState,
-  QoSFlow
-} from "./state/index.js"
+  QoSFlow,
+  SessionExpiryKeeper} from "./state/index.js"
 export {
   DEFAULT_WIRE_OPTIONS,
   PacketIdAllocator,

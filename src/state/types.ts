@@ -495,6 +495,16 @@ export type MqttWireOptions = {
    */
   readonly pingLimitAction?: PingLimitAction
   /**
+   * Who keeps sessions. `"none"`: the wire keeps no session state beyond the
+   * connection, so an accepting 5.0 CONNACK answering a non-zero Session Expiry
+   * Interval sets it to 0, telling the client its session ends with the
+   * connection. `"consumer"`: the caller keeps sessions, and the CONNACK keeps
+   * whatever Session Expiry Interval `onConnect` returned. Either way Session
+   * Present is 0 on a Clean Start and on a refusal. The constructor throws a
+   * `RangeError` for any other value. Default `"none"`.
+   */
+  readonly sessionExpiry?: SessionExpiryKeeper
+  /**
    * Collect the packets the wire sends while one `receive()` call is handling
    * its chunk, and hand them to `onSend` together, in order, once the chunk is
    * handled, instead of one `onSend` call per packet. A CONNACK still goes out
@@ -509,6 +519,12 @@ export type MqttWireOptions = {
  * What the wire does with a PINGREQ past `maximumPingsPerKeepAlive`.
  */
 export type PingLimitAction = "drop" | "disconnect"
+
+/**
+ * Who keeps sessions across connections: nobody (`"none"`) or the caller
+ * (`"consumer"`). See `MqttWireOptions.sessionExpiry`.
+ */
+export type SessionExpiryKeeper = "none" | "consumer"
 
 /**
  * Default options. `serverKeepAlive`, `topicAliasMaximum` and `assignClientId`
@@ -534,5 +550,6 @@ export const DEFAULT_WIRE_OPTIONS: Required<
   maximumSubscriptionsPerPacket: Number.POSITIVE_INFINITY,
   maximumPingsPerKeepAlive: 4,
   pingLimitAction: "drop",
+  sessionExpiry: "none",
   batchReplies: false
 }
