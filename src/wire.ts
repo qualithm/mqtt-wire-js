@@ -275,6 +275,16 @@ function advertise(asked: ConnackProperties, capabilities: ServerCapabilities): 
   }
 }
 
+/**
+ * Session Present is 0 on a Clean Start and on a refusal, whatever the hook
+ * returned [MQTT-3.2.2-2], [MQTT-3.2.2-6].
+ */
+function noSessionWhereNoneCanBe(connack: ConnackPacket, packet: ConnectPacket): ConnackPacket {
+  return connack.sessionPresent && (packet.cleanStart || connack.reasonCode !== 0x00)
+    ? { ...connack, sessionPresent: false }
+    : connack
+}
+
 /** The lower of two QoS levels. */
 function lowerQoS(a: QoS, b: QoS): QoS {
   return a < b ? a : b
@@ -320,6 +330,10 @@ function resolveOptions(options: MqttWireOptions): ResolvedWireOptions {
   const action: unknown = resolved.pingLimitAction
   if (action !== "drop" && action !== "disconnect") {
     throw new RangeError(`pingLimitAction must be "drop" or "disconnect", got ${String(action)}`)
+  }
+  const keeper: unknown = resolved.sessionExpiry
+  if (keeper !== "none" && keeper !== "consumer") {
+    throw new RangeError(`sessionExpiry must be "none" or "consumer", got ${String(keeper)}`)
   }
   return resolved
 }
@@ -1170,7 +1184,10 @@ export class MqttWire {
     const { signal } = this.hookAbort
     let connack: ConnackPacket
     try {
-      connack = this.assignClientIdentifier(packet, await this.hooks.onConnect(packet, { signal }))
+      connack = noSessionWhereNoneCanBe(
+        this.assignClientIdentifier(packet, await this.hooks.onConnect(packet, { signal })),
+        packet
+      )
       // A CONNACK that can't be encoded refuses the client like a throw does.
       this.encode(connack)
     } catch (err) {
@@ -1200,6 +1217,7 @@ export class MqttWire {
     if (connack.reasonCode === 0x00 && this.protocolVersion === "5.0") {
       connack = this.refuseWill(packet) ?? connack
     }
+    connack = this.applySessionExpiry(connack, packet)
 
     // Send CONNACK
     await this.sendConnack(connack)
@@ -1330,6 +1348,30 @@ export class MqttWire {
       return connack
     }
     return { ...connack, properties: { ...connack.properties, serverKeepAlive: ceiling } }
+  }
+
+  /**
+   * Under `sessionExpiry: "none"`, an accepting 5.0 CONNACK never promises a
+   * session: it answers a non-zero request with 0, and drops an interval the
+   * hook set when the client asked for none.
+   */
+  private applySessionExpiry(connack: ConnackPacket, packet: ConnectPacket): ConnackPacket {
+    if (
+      this.options.sessionExpiry !== "none" ||
+      this.protocolVersion !== "5.0" ||
+      connack.reasonCode !== 0x00
+    ) {
+      return connack
+    }
+    const requested = packet.properties?.sessionExpiryInterval ?? 0
+    if (requested !== 0) {
+      return { ...connack, properties: { ...connack.properties, sessionExpiryInterval: 0 } }
+    }
+    if ((connack.properties?.sessionExpiryInterval ?? 0) === 0) {
+      return connack
+    }
+    const { sessionExpiryInterval: _promised, ...properties } = connack.properties ?? {}
+    return { ...connack, properties }
   }
 
   /** The capabilities the options alone give. */

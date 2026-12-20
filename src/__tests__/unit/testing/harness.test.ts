@@ -56,7 +56,7 @@ describe("testing/harness", () => {
         reasonCode: 0x00
       }))
 
-      await harness.clientConnect()
+      await harness.clientConnect({ cleanStart: false })
 
       const connack = harness.lastSentPacketOfType(PacketType.CONNACK)
       expect(connack?.sessionPresent).toBe(true)
