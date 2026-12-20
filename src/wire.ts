@@ -10,7 +10,13 @@
 
 import { EncodeError } from "./codec/errors.js"
 import { PacketArrivals, StreamFramer } from "./codec/framing.js"
-import { PacketType } from "./constants.js"
+import {
+  DEFAULT_RECEIVE_MAXIMUM,
+  MAX_KEEP_ALIVE,
+  MAX_PACKET_SIZE,
+  MAX_TOPIC_ALIAS,
+  PacketType
+} from "./constants.js"
 import { MqttWireError, type MqttWireErrorCode } from "./errors.js"
 import {
   type DecodeOptions,
@@ -129,6 +135,18 @@ function connackReasonCode(code: ReasonCode): ConnackReasonCode {
 }
 
 /** Throw a `RangeError` unless `value` is an integer of at least `min`, or `Infinity`. */
+/** Check `maximumPacketSize`: an integer from 2 to `MAX_PACKET_SIZE`, or `Infinity` for that. */
+function checkPacketSizeLimit(value: number): void {
+  if (
+    value !== Number.POSITIVE_INFINITY &&
+    (!Number.isSafeInteger(value) || value < 2 || value > MAX_PACKET_SIZE)
+  ) {
+    throw new RangeError(
+      `maximumPacketSize must be an integer from 2 to ${String(MAX_PACKET_SIZE)} or Infinity, got ${String(value)}`
+    )
+  }
+}
+
 function checkLimit(name: string, value: number, min: number): void {
   if (value !== Number.POSITIVE_INFINITY && (!Number.isInteger(value) || value < min)) {
     throw new RangeError(
@@ -203,10 +221,10 @@ export class ReceiveMaximumExceededError extends MqttWireError {
 }
 
 /** Client Receive Maximum when CONNECT doesn't set one. */
-const DEFAULT_CLIENT_RECEIVE_MAXIMUM = 65535
+const DEFAULT_CLIENT_RECEIVE_MAXIMUM = DEFAULT_RECEIVE_MAXIMUM
 
 /** Client Maximum Packet Size when CONNECT doesn't set one: the protocol's own limit. */
-const DEFAULT_CLIENT_MAXIMUM_PACKET_SIZE = 268435455
+const DEFAULT_CLIENT_MAXIMUM_PACKET_SIZE = MAX_PACKET_SIZE
 
 /**
  * Error thrown for invalid state transitions.
@@ -246,7 +264,9 @@ function advertise(asked: ConnackProperties, capabilities: ServerCapabilities): 
   // A value the protocol assumes anyway is sent only when the hook sent it.
   return {
     ...asked,
-    ...((receiveMaximum !== 65535 || asked.receiveMaximum !== undefined) && { receiveMaximum }),
+    ...((receiveMaximum !== DEFAULT_RECEIVE_MAXIMUM || asked.receiveMaximum !== undefined) && {
+      receiveMaximum
+    }),
     ...(maximumQoS !== 2 && { maximumQoS }),
     ...((!retainAvailable || asked.retainAvailable !== undefined) && { retainAvailable }),
     ...((topicAliasMaximum !== 0 || asked.topicAliasMaximum !== undefined) && {
@@ -283,13 +303,13 @@ function resolveOptions(options: MqttWireOptions): ResolvedWireOptions {
   const { serverKeepAlive } = resolved
   if (
     serverKeepAlive !== undefined &&
-    (!Number.isInteger(serverKeepAlive) || serverKeepAlive < 1 || serverKeepAlive > 65535)
+    (!Number.isInteger(serverKeepAlive) || serverKeepAlive < 1 || serverKeepAlive > MAX_KEEP_ALIVE)
   ) {
     throw new RangeError(
-      `serverKeepAlive must be an integer from 1 to 65535, got ${String(serverKeepAlive)}`
+      `serverKeepAlive must be an integer from 1 to ${String(MAX_KEEP_ALIVE)}, got ${String(serverKeepAlive)}`
     )
   }
-  checkLimit("maximumPacketSize", resolved.maximumPacketSize, 1)
+  checkPacketSizeLimit(resolved.maximumPacketSize)
   checkLimit("maximumQueuedBytes", resolved.maximumQueuedBytes, 1)
   checkLimit("topicAliasMaximum", resolved.topicAliasMaximum ?? 0, 0)
   checkLimit("outboundTopicAliasMaximum", resolved.outboundTopicAliasMaximum, 0)
@@ -548,8 +568,11 @@ export class MqttWire {
   constructor(hooks: LifecycleHooks, options: MqttWireOptions = {}) {
     this.hooks = hooks
     this.options = resolveOptions(options)
-    this.framer = new StreamFramer(this.options.maximumPacketSize)
-    this.serverReceiveMaximum = Math.max(1, Math.min(65535, this.options.receiveMaximum))
+    this.framer = new StreamFramer(Math.min(this.options.maximumPacketSize, MAX_PACKET_SIZE))
+    this.serverReceiveMaximum = Math.max(
+      1,
+      Math.min(DEFAULT_RECEIVE_MAXIMUM, this.options.receiveMaximum)
+    )
     this.capabilities = this.optionCapabilities()
     this.decodeOptions = {
       sender: "client",
@@ -1315,7 +1338,7 @@ export class MqttWire {
       receiveMaximum: this.serverReceiveMaximum,
       maximumQoS: this.options.maximumQoS,
       retainAvailable: this.options.retainAvailable,
-      topicAliasMaximum: Math.min(65535, this.options.topicAliasMaximum ?? 0),
+      topicAliasMaximum: Math.min(MAX_TOPIC_ALIAS, this.options.topicAliasMaximum ?? 0),
       subscriptionIdentifiersAvailable: true
     }
   }
@@ -1335,13 +1358,16 @@ export class MqttWire {
     }
     const asked = connack.properties ?? {}
     const aliasCeiling =
-      this.options.topicAliasMaximum === undefined ? 65535 : limits.topicAliasMaximum
+      this.options.topicAliasMaximum === undefined ? MAX_TOPIC_ALIAS : limits.topicAliasMaximum
     const maximumPacketSize = Math.min(
       asked.maximumPacketSize ?? Number.POSITIVE_INFINITY,
       this.options.maximumPacketSize
     )
     this.capabilities = {
-      receiveMaximum: Math.min(asked.receiveMaximum ?? 65535, limits.receiveMaximum),
+      receiveMaximum: Math.min(
+        asked.receiveMaximum ?? DEFAULT_RECEIVE_MAXIMUM,
+        limits.receiveMaximum
+      ),
       maximumQoS: lowerQoS(asked.maximumQoS ?? 2, limits.maximumQoS),
       retainAvailable: (asked.retainAvailable ?? true) && limits.retainAvailable,
       topicAliasMaximum: Math.min(
@@ -2270,6 +2296,10 @@ export class MqttWire {
     this.receivesInFlight = 0
     this.waitingBytes = 0
     this._clientId = null
+    this.protocolVersion = "5.0"
+    this.topicAliases = null
+    this.lastActivity = 0
+    this.lastSendError = undefined
     this.state = "awaiting-connect"
   }
 }

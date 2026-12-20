@@ -4,6 +4,7 @@
  * @packageDocumentation
  */
 
+import { DEFAULT_MAXIMUM_PACKET_SIZE, DEFAULT_RECEIVE_MAXIMUM } from "../constants.js"
 import type {
   ConnackPacket,
   ConnectPacket,
@@ -332,8 +333,9 @@ export type MqttWireOptions = {
    * The largest packet, in bytes, the server accepts. A larger one ends the
    * session with 0x95 (Packet too large). An accepting 5.0 CONNACK advertises
    * it; `onConnect` may advertise a smaller Maximum Packet Size, which the wire
-   * sends but doesn't enforce. A positive integer or `Infinity`; the
-   * constructor throws a `RangeError` otherwise. Default: the protocol's limit.
+   * sends but doesn't enforce. An integer from 2 to `MAX_PACKET_SIZE`, or
+   * `Infinity` for that limit; the constructor throws a `RangeError` otherwise.
+   * Default: `MAX_PACKET_SIZE`, the protocol's limit.
    */
   readonly maximumPacketSize?: number
   /**
@@ -515,14 +517,14 @@ export type PingLimitAction = "drop" | "disconnect"
 export const DEFAULT_WIRE_OPTIONS: Required<
   Omit<MqttWireOptions, "serverKeepAlive" | "topicAliasMaximum" | "assignClientId">
 > = {
-  maximumPacketSize: 268435455, // MAX_VARIABLE_BYTE_INTEGER
+  maximumPacketSize: DEFAULT_MAXIMUM_PACKET_SIZE,
   maximumQueuedBytes: 16 * 1024 * 1024,
   outboundTopicAliasMaximum: 16,
   keepAliveMultiplier: 1.5,
   retryInterval: 5000,
   maxRetries: 3,
   pubackAfterDelivery: false,
-  receiveMaximum: 65535,
+  receiveMaximum: DEFAULT_RECEIVE_MAXIMUM,
   maximumQoS: 2,
   retainAvailable: true,
   closeTimeoutMs: 5000,
