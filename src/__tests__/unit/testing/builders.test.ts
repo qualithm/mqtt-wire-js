@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest"
 
 import { PacketType } from "../../../constants.js"
+import { decodePacket } from "../../../packets/decode.js"
+import { encodePacket } from "../../../packets/encode.js"
 import {
   auth,
   AuthBuilder,
@@ -573,6 +575,45 @@ describe("testing/builders", () => {
       expect(packet.reasonCode).toBe(0x00)
       expect(packet.properties?.reasonString).toBe("pubcomp reason")
       expect(packet.properties?.userProperties).toEqual([["comp-key", "comp-value"]])
+    })
+  })
+  describe("built packets", () => {
+    it("keep their arrays when the builder is used again", () => {
+      const sub = subscribe(1, "a/#")
+      const subPacket = sub.build()
+      sub.topic("b/#", 1)
+      expect(subPacket.subscriptions.map((s) => s.topicFilter)).toEqual(["a/#"])
+
+      const subAck = suback(1).granted(0)
+      const subAckPacket = subAck.build()
+      subAck.granted(1)
+      expect(subAckPacket.reasonCodes).toEqual([0])
+
+      const unsub = unsubscribe(1, "a/#")
+      const unsubPacket = unsub.build()
+      unsub.topic("b/#")
+      expect(unsubPacket.topicFilters).toEqual(["a/#"])
+
+      const unsubAck = unsuback(1).success(1)
+      const unsubAckPacket = unsubAck.build()
+      unsubAck.success(1)
+      expect(unsubAckPacket.reasonCodes).toEqual([0x00])
+    })
+
+    it("refuse a QoS 1 or 2 publish with no packet id", () => {
+      expect(() => publish("t").qos(1).build()).toThrow("publish with qos 1 requires a packet id")
+      expect(() => publish("t").qos(2).build()).toThrow("publish with qos 2 requires a packet id")
+    })
+
+    it("encode and decode the module example's publish cleanly", () => {
+      const packet = publish("sensors/temp").payload("22.5").qos(1).packetId(1).build()
+      const decoded = decodePacket(encodePacket(packet))
+      expect(decoded.ok && decoded.value.packet).toMatchObject({
+        type: PacketType.PUBLISH,
+        topic: "sensors/temp",
+        qos: 1,
+        packetId: 1
+      })
     })
   })
 })
