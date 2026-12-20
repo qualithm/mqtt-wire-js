@@ -5171,6 +5171,33 @@ describe("MqttWire reason codes outside the packet's table", () => {
     })
     expect(packetIds.isInUse(packetId ?? 0)).toBe(false)
   })
+
+  it("holds no packet ID, flow or topic alias for a publish whose send throws", async () => {
+    const { wire, sentPackets, onSend } = createWire({}, { topicAliasMaximum: 5 })
+    await connectClient(wire, { properties: { topicAliasMaximum: 5 } })
+    const { packetIds, qosFlows } = wire as unknown as {
+      packetIds: PacketIdAllocator
+      qosFlows: { outboundCount: number }
+    }
+    onSend.mockRejectedValueOnce(new Error("socket closed"))
+
+    await expect(wire.publish("t/a", new Uint8Array([1]), { qos: 1 })).rejects.toThrow(
+      "socket closed"
+    )
+    expect(packetIds.count).toBe(0)
+    expect(qosFlows.outboundCount).toBe(0)
+
+    const before = sentPackets.length
+    await wire.publish("t/a", new Uint8Array([2]), { qos: 1 })
+    expect(packetIds.count).toBe(1)
+    const sent = decodePacket(sentPackets[before], "5.0")
+    // The retry sends the full topic, since the client never saw the alias assigned.
+    expect(sent.ok && sent.value.packet).toMatchObject({
+      type: PacketType.PUBLISH,
+      topic: "t/a",
+      properties: { topicAlias: 1 }
+    })
+  })
 })
 
 describe("MqttWire inbound topics", () => {

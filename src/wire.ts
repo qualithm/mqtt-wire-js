@@ -864,7 +864,7 @@ export class MqttWire {
 
     const outbound: PublishPacket =
       qos === 0 ? sized : { ...message, qos, packetId: this.packetIds.allocate() }
-    aliases?.getOrAssignOutbound(topic)
+    const assigned = aliases?.getOrAssignOutbound(topic)
 
     // Track QoS flow before sending
     const now = Date.now()
@@ -874,7 +874,19 @@ export class MqttWire {
       this.qosFlows.startQoS2Outbound(outbound, now)
     }
 
-    await this.sendPacket(outbound)
+    try {
+      await this.sendPacket(outbound)
+    } catch (error) {
+      // Nothing reached the client, so nothing it could acknowledge or refer to stays held.
+      if (outbound.packetId !== undefined) {
+        this.qosFlows.cancelOutbound(outbound.packetId)
+        this.packetIds.release(outbound.packetId)
+      }
+      if (assigned?.sendTopic === true) {
+        aliases?.releaseOutbound(topic, assigned.alias)
+      }
+      throw error
+    }
     return outbound.packetId
   }
 
