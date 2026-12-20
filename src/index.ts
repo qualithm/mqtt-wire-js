@@ -33,6 +33,7 @@ export type {
   DisconnectReasonCode,
   PubackReasonCode,
   PubrelReasonCode,
+  ServerDisconnectReasonCode,
   SubackReasonCode,
   UnsubackReasonCode
 } from "./reason-codes.js"
