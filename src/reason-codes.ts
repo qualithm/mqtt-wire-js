@@ -109,6 +109,8 @@ export type SubackReasonCode = (typeof SUBACK_REASON_CODES)[number]
 export type UnsubackReasonCode = (typeof UNSUBACK_REASON_CODES)[number]
 /** A reason code DISCONNECT can carry. */
 export type DisconnectReasonCode = (typeof DISCONNECT_REASON_CODES)[number]
+/** A reason code a server's DISCONNECT can carry: all but 0x04, which only a client sends. */
+export type ServerDisconnectReasonCode = Exclude<DisconnectReasonCode, 0x04>
 /** A reason code AUTH can carry. */
 export type AuthReasonCode = (typeof AUTH_REASON_CODES)[number]
 

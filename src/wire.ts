@@ -38,8 +38,8 @@ import {
   CONNACK_REASON_CODES,
   type ConnackReasonCode,
   DISCONNECT_REASON_CODES,
-  type DisconnectReasonCode,
-  isReasonCodeIn
+  isReasonCodeIn,
+  type ServerDisconnectReasonCode
 } from "./reason-codes.js"
 import { PacketIdAllocator } from "./state/packet-id.js"
 import { QoSFlowTracker } from "./state/qos-flow.js"
@@ -922,7 +922,7 @@ export class MqttWire {
    *   stays connected
    */
   async disconnect(
-    reasonCode: DisconnectReasonCode = 0x00,
+    reasonCode: ServerDisconnectReasonCode = 0x00,
     properties?: DisconnectPacket["properties"]
   ): Promise<void> {
     const packet: DisconnectPacket = { type: PacketType.DISCONNECT, reasonCode, properties }

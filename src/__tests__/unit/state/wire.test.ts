@@ -16,7 +16,11 @@ import type {
   UnsubackPacket,
   UnsubscribePacket
 } from "../../../packets/types.js"
-import type { ConnackReasonCode, PubackReasonCode } from "../../../reason-codes.js"
+import type {
+  ConnackReasonCode,
+  PubackReasonCode,
+  ServerDisconnectReasonCode
+} from "../../../reason-codes.js"
 import { type PacketIdAllocator, PacketIdExhaustedError } from "../../../state/packet-id.js"
 import type { QoSFlowTracker } from "../../../state/qos-flow.js"
 import { TopicAliasError } from "../../../state/topic-alias.js"
@@ -4825,6 +4829,27 @@ describe("MqttWire refuses packets a server must not send", () => {
 
     await wire.disconnect()
     expect(wire.connectionState).toBe("disconnected")
+  })
+
+  it.each([
+    ["0x04, which only a client sends", 0x04, "INVALID_PACKET"],
+    ["0x86, which DISCONNECT can't carry", 0x86, "INVALID_PACKET"]
+  ])("keeps the session when disconnect() is given %s", async (_name, reasonCode, code) => {
+    const { wire, onSend } = createWire()
+    await receivePacket(wire, {
+      type: PacketType.CONNECT,
+      protocolVersion: "5.0",
+      clientId: "c",
+      cleanStart: true,
+      keepAlive: 0
+    })
+    onSend.mockClear()
+
+    await expect(
+      wire.disconnect(reasonCode as unknown as ServerDisconnectReasonCode)
+    ).rejects.toMatchObject({ name: "MqttWireError", code })
+    expect(wire.isConnected).toBe(true)
+    expect(onSend).not.toHaveBeenCalled()
   })
 })
 
