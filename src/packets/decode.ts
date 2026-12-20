@@ -6,7 +6,7 @@
  * @packageDocumentation
  */
 
-import { parsePacketFrame } from "../codec/framing.js"
+import { readFixedHeader } from "../codec/framing.js"
 import { BinaryReader } from "../codec/reader.js"
 import { PacketType } from "../constants.js"
 import {
@@ -1191,13 +1191,13 @@ export function decodePacket(
   offset = 0,
   options: DecodeOptions = {}
 ): DecodeResult<DecodedPacket> {
-  const header = parsePacketFrame(buffer, offset)
+  const reader = new BinaryReader(buffer, offset)
+  const header = readFixedHeader(reader)
   if (!header.ok) {
     return header
   }
 
-  const { packetType, flags, remainingLength, headerSize } = header.value
-  const reader = new BinaryReader(buffer, offset + headerSize)
+  const { packetType, flags, remainingLength } = header.value
 
   // Validate we have enough bytes for the remaining length
   if (!reader.hasRemaining(remainingLength)) {

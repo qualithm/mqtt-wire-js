@@ -66,3 +66,13 @@ describe.each(ACKS)("ack type $type", ({ type, firstByte, own, foreign, specRef 
     expect(result.ok).toBe(false)
   })
 })
+
+describe("decodePacket fixed header", () => {
+  it("reports a truncated packet as incomplete before refusing its type", () => {
+    const result = decodePacket(new Uint8Array([0x00, 0x05]), "5.0")
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.error.code).toBe("INCOMPLETE")
+    }
+  })
+})

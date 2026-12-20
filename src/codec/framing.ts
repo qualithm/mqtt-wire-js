@@ -9,7 +9,8 @@
 
 import { MAX_PACKET_SIZE } from "../constants.js"
 import { decodeError, type DecodeResult, err, ok } from "../types.js"
-import { decodeVariableByteInteger, hasCompleteVariableByteInteger } from "./varint.js"
+import { BinaryReader } from "./reader.js"
+import { hasCompleteVariableByteInteger } from "./varint.js"
 
 // -----------------------------------------------------------------------------
 // Types
@@ -146,6 +147,39 @@ function readFrameHeader(
   return { status: "header", totalSize }
 }
 
+/** A packet's fixed header: its type, its flags and the length of the rest. */
+export type FixedHeader = {
+  packetType: number
+  flags: number
+  remainingLength: number
+}
+
+/**
+ * Reads a fixed header at the reader's position: the one place the type byte
+ * and remaining length are parsed. It doesn't check the type, so a caller can
+ * report a truncated packet as incomplete before refusing its type.
+ *
+ * @param reader - Reader positioned at the packet's first byte
+ * @returns The header, with the reader moved past it, or an error
+ */
+export function readFixedHeader(reader: BinaryReader): DecodeResult<FixedHeader> {
+  const byte1 = reader.readUint8()
+  if (!byte1.ok) {
+    return byte1
+  }
+
+  const remainingLength = reader.readVariableByteInteger()
+  if (!remainingLength.ok) {
+    return remainingLength
+  }
+
+  return ok({
+    packetType: (byte1.value >> 4) & 0x0f,
+    flags: byte1.value & 0x0f,
+    remainingLength: remainingLength.value
+  })
+}
+
 /**
  * Parses packet frame information from a complete packet.
  *
@@ -163,7 +197,6 @@ export function parsePacketFrame(buffer: Uint8Array, offset = 0): DecodeResult<P
 
   const firstByte = buffer[offset]
   const packetType = (firstByte >> 4) & 0x0f
-  const flags = firstByte & 0x0f
 
   if (packetType < 1 || packetType > 15) {
     return err(
@@ -176,13 +209,14 @@ export function parsePacketFrame(buffer: Uint8Array, offset = 0): DecodeResult<P
     )
   }
 
-  const remainingLengthResult = decodeVariableByteInteger(buffer, offset + 1)
-  if (!remainingLengthResult.ok) {
-    return remainingLengthResult
+  const reader = new BinaryReader(buffer, offset)
+  const header = readFixedHeader(reader)
+  if (!header.ok) {
+    return header
   }
 
-  const { value: remainingLength, bytesRead: remainingLengthSize } = remainingLengthResult.value
-  const headerSize = 1 + remainingLengthSize
+  const { flags, remainingLength } = header.value
+  const headerSize = reader.offset - offset
   const totalSize = headerSize + remainingLength
 
   return ok({
