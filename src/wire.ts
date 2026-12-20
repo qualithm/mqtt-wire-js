@@ -260,7 +260,7 @@ function lowerQoS(a: QoS, b: QoS): QoS {
   return a < b ? a : b
 }
 
-type OptionWithoutDefault = "serverKeepAlive" | "topicAliasMaximum"
+type OptionWithoutDefault = "serverKeepAlive" | "topicAliasMaximum" | "assignClientId"
 
 /** Options with their defaults applied, but for the ones that have none. */
 type ResolvedWireOptions = Required<Omit<MqttWireOptions, OptionWithoutDefault>> &
@@ -1135,12 +1135,16 @@ export class MqttWire {
     // Store keepalive
     this.clientKeepAlive = packet.keepAlive
 
+    if (await this.refusedEmptyClientId(packet)) {
+      return
+    }
+
     // Call onConnect hook to get CONNACK
     const { generation } = this
     const { signal } = this.hookAbort
     let connack: ConnackPacket
     try {
-      connack = await this.hooks.onConnect(packet, { signal })
+      connack = this.assignClientIdentifier(packet, await this.hooks.onConnect(packet, { signal }))
       // A CONNACK that can't be encoded refuses the client like a throw does.
       this.encode(connack)
     } catch (err) {
@@ -1194,7 +1198,7 @@ export class MqttWire {
     // Connection successful
     this.stopConnectTimer()
     this.state = "connected"
-    this._clientId = connack.properties?.assignedClientIdentifier ?? packet.clientId
+    this._clientId = this.toldClientId(packet, connack)
 
     this.qosFlows.setReceiveMaximum(this.clientReceiveMaximum)
 
@@ -1206,6 +1210,65 @@ export class MqttWire {
 
     // Start keepalive timer
     this.startKeepalive()
+  }
+
+  /**
+   * Refuse an empty 3.1.1 client ID without clean session before `onConnect`
+   * runs [MQTT-3.1.3-8].
+   *
+   * @returns whether the CONNECT was refused
+   */
+  private async refusedEmptyClientId(packet: ConnectPacket): Promise<boolean> {
+    if (packet.protocolVersion !== "3.1.1" || packet.clientId !== "" || packet.cleanStart) {
+      return false
+    }
+    await this.sendConnack({ type: PacketType.CONNACK, sessionPresent: false, reasonCode: 0x85 })
+    await this.endSession(
+      undefined,
+      new ProtocolError(
+        "client identifier rejected: an empty client id needs clean session",
+        0x85,
+        "CONNECTION_REFUSED"
+      )
+    )
+    return true
+  }
+
+  /**
+   * The client ID the client was told: a 3.1.1 CONNACK carries no properties,
+   * so a 3.1.1 client keeps the ID it sent.
+   */
+  private toldClientId(packet: ConnectPacket, connack: ConnackPacket): string {
+    return this.protocolVersion === "5.0"
+      ? (connack.properties?.assignedClientIdentifier ?? packet.clientId)
+      : packet.clientId
+  }
+
+  /**
+   * The hook's CONNACK, with an Assigned Client Identifier for a 5.0 client
+   * that sent an empty ID and was accepted without one [MQTT-3.2.2-16].
+   *
+   * @throws {TypeError} when neither the hook nor `assignClientId` gives one
+   */
+  private assignClientIdentifier(packet: ConnectPacket, connack: ConnackPacket): ConnackPacket {
+    if (
+      packet.protocolVersion !== "5.0" ||
+      packet.clientId !== "" ||
+      connack.reasonCode !== 0x00 ||
+      connack.properties?.assignedClientIdentifier !== undefined
+    ) {
+      return connack
+    }
+    const { assignClientId } = this.options
+    if (assignClientId === undefined) {
+      throw new TypeError(
+        "onConnect accepted an empty client id without an assignedClientIdentifier: return one or set assignClientId"
+      )
+    }
+    return {
+      ...connack,
+      properties: { ...connack.properties, assignedClientIdentifier: assignClientId() }
+    }
   }
 
   /** Send a CONNACK, noting the send so a connect timeout can wait for it. */

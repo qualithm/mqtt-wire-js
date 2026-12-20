@@ -6103,3 +6103,74 @@ describe("MqttWire inbound topic aliases across a QoS 2 flow [§3.3.2.3.4]", () 
     expect([...sentPackets[sentPackets.length - 1]]).toEqual([0xe0, 0x01, 0x94])
   })
 })
+
+describe("MqttWire empty client IDs", () => {
+  it("refuses an empty 3.1.1 client ID without clean session with 0x02, before onConnect [MQTT-3.1.3-8]", async () => {
+    const onDisconnect = vi.fn()
+    const { wire, onConnect, sentPackets } = createWire({ onDisconnect })
+    await connectClient(wire, { protocolVersion: "3.1.1", clientId: "", cleanStart: false })
+
+    expect(onConnect).not.toHaveBeenCalled()
+    expect(sentPackets.map((bytes) => [...bytes])).toEqual([[0x20, 0x02, 0x00, 0x02]])
+    expect(wire.connectionState).toBe("disconnected")
+    expect(onDisconnect).toHaveBeenCalledWith(
+      undefined,
+      expect.objectContaining({ reasonCode: 0x85, code: "CONNECTION_REFUSED" })
+    )
+  })
+
+  it("accepts an empty 3.1.1 client ID with clean session, and keeps the ID the client sent", async () => {
+    const { wire } = createWire({
+      onConnect: () => ({
+        type: PacketType.CONNACK,
+        sessionPresent: false,
+        reasonCode: 0x00,
+        properties: { assignedClientIdentifier: "assigned" }
+      })
+    })
+    await connectClient(wire, { protocolVersion: "3.1.1", clientId: "", cleanStart: true })
+
+    expect(wire.isConnected).toBe(true)
+    // A 3.1.1 CONNACK carries no properties, so the client never learns "assigned".
+    expect(wire.clientId).toBe("")
+  })
+
+  it("assigns a 5.0 client ID with assignClientId when onConnect gives none [MQTT-3.2.2-16]", async () => {
+    const { wire, sentPackets } = createWire({}, { assignClientId: () => "made-up" })
+    await connectClient(wire, { clientId: "" })
+
+    expect(wire.clientId).toBe("made-up")
+    const connack = decodePacket(sentPackets[0], "5.0")
+    expect(connack.ok && connack.value.packet).toMatchObject({
+      type: PacketType.CONNACK,
+      reasonCode: 0x00,
+      properties: { assignedClientIdentifier: "made-up" }
+    })
+  })
+
+  it("keeps the 5.0 client ID onConnect assigned over assignClientId", async () => {
+    const { wire } = createWire(
+      {
+        onConnect: () => ({
+          type: PacketType.CONNACK,
+          sessionPresent: false,
+          reasonCode: 0x00,
+          properties: { assignedClientIdentifier: "from-hook" }
+        })
+      },
+      { assignClientId: () => "made-up" }
+    )
+    await connectClient(wire, { clientId: "" })
+    expect(wire.clientId).toBe("from-hook")
+  })
+
+  it("refuses an empty 5.0 client ID with a TypeError when nothing assigns one", async () => {
+    const onDisconnect = vi.fn()
+    const { wire, sentPackets } = createWire({ onDisconnect })
+    await connectClient(wire, { clientId: "" })
+
+    expect(wire.connectionState).toBe("disconnected")
+    expect(sentPackets.map((bytes) => [...bytes])).toEqual([[0x20, 0x03, 0x00, 0x80, 0x00]])
+    expect(onDisconnect).toHaveBeenCalledWith(undefined, expect.any(TypeError))
+  })
+})
