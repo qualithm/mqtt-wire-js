@@ -266,6 +266,11 @@ The wire knows only the subscriptions made on its own connection. When you resum
 (a CONNACK with `sessionPresent` true), or deliver for a subscription it can't see, pass
 `properties.subscriptionIdentifiers` to `publish()`; it then adds none of its own.
 
+The wire keeps no session past the connection, so by default an accepting 5.0 CONNACK sets the
+Session Expiry Interval to 0 when the client asked for more. If you store sessions yourself, pass
+`sessionExpiry: "consumer"` and return your own interval from `onConnect`. Session Present is 0 on a
+Clean Start and on a refusal, whatever `onConnect` returns.
+
 To turn identifiers off, advertise `subscriptionIdentifiersAvailable: false` in your `onConnect`
 CONNACK. A SUBSCRIBE that carries one then ends the session with DISCONNECT 0xA1.
 
