@@ -124,34 +124,11 @@ function readFrameHeader(
     return INCOMPLETE
   }
 
-  // Parse fixed header byte
-  const firstByte = buffer[offset]
-  const packetType = (firstByte >> 4) & 0x0f
-
-  // Validate packet type
-  if (packetType < 1 || packetType > 15) {
-    return {
-      status: "error",
-      error: decodeError(
-        "MALFORMED_PACKET",
-        `invalid packet type: ${String(packetType)}`,
-        "§2.1.2",
-        offset
-      )
-    }
+  const frame = parsePacketFrame(buffer, offset)
+  if (!frame.ok) {
+    return { status: "error", error: frame.error }
   }
-
-  // Parse remaining length
-  const remainingLengthResult = decodeVariableByteInteger(buffer, offset + 1)
-  if (!remainingLengthResult.ok) {
-    return {
-      status: "error",
-      error: remainingLengthResult.error
-    }
-  }
-
-  const { value: remainingLength, bytesRead: remainingLengthSize } = remainingLengthResult.value
-  const totalSize = 1 + remainingLengthSize + remainingLength
+  const { totalSize } = frame.value
 
   // Check packet size limit
   if (totalSize > maxPacketSize) {
