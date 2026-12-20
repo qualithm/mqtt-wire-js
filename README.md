@@ -287,6 +287,11 @@ that is nothing. A smaller Maximum Packet Size is advertised but not enforced, s
 An MQTT 3.1.1 CONNACK can't carry any of this, so a 3.1.1 session is held to the options alone, and
 closes with no reason given when a client goes over one.
 
+Aliases the other way, on the PUBLISHes the server sends, are capped by `outboundTopicAliasMaximum`
+as well as by the client's own Topic Alias Maximum. It defaults to 16, and 0 turns them off. Once
+every alias is in use, the least recently used one is reassigned and sent with its new topic, so a
+server publishing on many topics keeps a bounded table.
+
 ```ts
 const wire = new MqttWire(hooks, {
   receiveMaximum: 32,

@@ -364,6 +364,13 @@ export type MqttWireOptions = {
    * be told its ID [MQTT-3.2.2-16].
    */
   readonly assignClientId?: () => string
+  /**
+   * The most topic aliases the server assigns to its own PUBLISHes, below the
+   * Topic Alias Maximum in the client's CONNECT. When every one is in use, the
+   * least recently used is reassigned and sent with its new topic. A
+   * non-negative integer; 0 turns outbound aliases off. Default 16.
+   */
+  readonly outboundTopicAliasMaximum?: number
   /** Keepalive timeout multiplier (default 1.5 per spec) */
   readonly keepAliveMultiplier?: number
   /** Reserved: the wire doesn't retransmit, so this has no effect. */
@@ -510,6 +517,7 @@ export const DEFAULT_WIRE_OPTIONS: Required<
 > = {
   maximumPacketSize: 268435455, // MAX_VARIABLE_BYTE_INTEGER
   maximumQueuedBytes: 16 * 1024 * 1024,
+  outboundTopicAliasMaximum: 16,
   keepAliveMultiplier: 1.5,
   retryInterval: 5000,
   maxRetries: 3,
