@@ -357,6 +357,13 @@ export type MqttWireOptions = {
    * advertises none. A non-negative integer; 0 turns aliases off.
    */
   readonly topicAliasMaximum?: number
+  /**
+   * Make a client ID for a 5.0 client that connected with an empty one, when
+   * `onConnect` accepts it without an `assignedClientIdentifier`. Left unset,
+   * such a CONNACK refuses the client with a `TypeError`, since the client must
+   * be told its ID [MQTT-3.2.2-16].
+   */
+  readonly assignClientId?: () => string
   /** Keepalive timeout multiplier (default 1.5 per spec) */
   readonly keepAliveMultiplier?: number
   /** Reserved: the wire doesn't retransmit, so this has no effect. */
@@ -495,11 +502,11 @@ export type MqttWireOptions = {
 export type PingLimitAction = "drop" | "disconnect"
 
 /**
- * Default options. `serverKeepAlive` and `topicAliasMaximum` have none: leaving
- * one unset has a meaning of its own.
+ * Default options. `serverKeepAlive`, `topicAliasMaximum` and `assignClientId`
+ * have none: leaving one unset has a meaning of its own.
  */
 export const DEFAULT_WIRE_OPTIONS: Required<
-  Omit<MqttWireOptions, "serverKeepAlive" | "topicAliasMaximum">
+  Omit<MqttWireOptions, "serverKeepAlive" | "topicAliasMaximum" | "assignClientId">
 > = {
   maximumPacketSize: 268435455, // MAX_VARIABLE_BYTE_INTEGER
   maximumQueuedBytes: 16 * 1024 * 1024,
