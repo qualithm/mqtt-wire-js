@@ -426,6 +426,10 @@ The wire answers a CONNECT it can't accept before your `onConnect` runs, then cl
 `onError` gets the `ProtocolError` in each case, with code `UNSUPPORTED_PROTOCOL_VERSION` and reason
 0x84 for a level the wire doesn't support.
 
+MQTT 5.0 enhanced authentication (the AUTH exchange) is unsupported. An AUTH from a connected client
+ends the session with DISCONNECT 0x82, or 0x87 (Not authorized) when its CONNECT named an
+authentication method.
+
 ### Error Handling
 
 MqttWire uses lifecycle hooks for error reporting. `receive()` does not reject on protocol errors or
