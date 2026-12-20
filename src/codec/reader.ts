@@ -24,15 +24,17 @@ import { decodeVariableByteInteger } from "./varint.js"
  *
  * @example
  * ```ts
- * const reader = new BinaryReader(buffer)
+ * function readHeader(buffer: Uint8Array): DecodeResult<[number, string]> {
+ *   const reader = new BinaryReader(buffer)
  *
- * const byte = reader.readUint8()
- * if (!byte.ok) return byte
+ *   const byte = reader.readUint8()
+ *   if (!byte.ok) return byte
  *
- * const str = reader.readMqttString()
- * if (!str.ok) return str
+ *   const str = reader.readMqttString()
+ *   if (!str.ok) return str
  *
- * console.log(byte.value, str.value)
+ *   return ok([byte.value, str.value])
+ * }
  * ```
  */
 export class BinaryReader {

@@ -418,13 +418,15 @@ function unref(timer: ReturnType<typeof setTimeout>): void {
  *     packetId: packet.packetId,
  *     reasonCodes: packet.subscriptions.map(s => s.options.qos)
  *   }),
- *   onDisconnect: () => socket.end(),
+ *   onDisconnect: () => {
+ *     socket.end()
+ *   },
  *   onError: (err) => console.error(err)
  * })
  *
  * // Receive data from transport. A hook error ends the session through
  * // onDisconnect; a rejection here is a bug in the wire.
- * socket.on('data', (chunk) => {
+ * socket.on('data', (chunk: Buffer) => {
  *   wire.receive(chunk).catch(() => socket.destroy())
  * })
  *

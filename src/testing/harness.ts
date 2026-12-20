@@ -15,7 +15,7 @@
  *
  * // Verify server sent CONNACK
  * expect(harness.sentPackets).toHaveLength(1)
- * expect(harness.sentPackets[0].type).toBe(PacketType.CONNACK)
+ * expect(harness.sentPackets[0].packet?.type).toBe(PacketType.CONNACK)
  *
  * // Simulate client PUBLISH
  * await harness.clientPublish("topic", "hello")
