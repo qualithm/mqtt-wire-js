@@ -562,4 +562,9 @@ describe("topic", () => {
       expect(topicMatches("sport/tennis/score", "$share/g/sport/+/score")).toBe(false)
     })
   })
+
+  it("refuses a topic name holding U+0000 [§4.7.3]", () => {
+    expect(validateTopicName("a\u0000b").ok).toBe(false)
+    expect(isValidTopicName("a\u0000b")).toBe(false)
+  })
 })

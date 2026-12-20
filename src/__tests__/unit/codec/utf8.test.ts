@@ -4,6 +4,7 @@
  * Tests MQTT string restrictions per §1.5.4.
  */
 
+import fc from "fast-check"
 import { describe, expect, it } from "vitest"
 
 import {
@@ -17,6 +18,7 @@ import {
   utf8ByteLength,
   validateMqttUtf8
 } from "../../../codec/utf8.js"
+import { arbMqttString } from "../../../testing/generators.js"
 
 describe("utf8", () => {
   describe("isValidMqttString [§1.5.4]", () => {
@@ -372,6 +374,33 @@ describe("utf8", () => {
     it("throws for data exceeding 65535 bytes", () => {
       const largeData = new Uint8Array(65_536)
       expect(() => encodeMqttBinary(largeData)).toThrow(RangeError)
+    })
+  })
+
+  describe("encodeMqttString refuses what decodeMqttString refuses [§1.5.4]", () => {
+    it.each([
+      ["U+0000", "a\u0000b"],
+      ["U+0001", "a\u0001"],
+      ["U+001F", "\u001f"],
+      ["U+007F", "\u007f"],
+      ["U+009F", "\u009f"],
+      ["a lone high surrogate", "a\ud800b"],
+      ["a lone low surrogate", "\udc00"],
+      ["a high surrogate at the end", "a\udbff"]
+    ])("throws INVALID_STRING for %s", (_name, str) => {
+      expect(() => encodeMqttString(str)).toThrow(
+        expect.objectContaining({ name: "EncodeError", code: "INVALID_STRING" })
+      )
+    })
+
+    it("round-trips any string MQTT allows, multi-byte and surrogate pairs included", () => {
+      fc.assert(
+        fc.property(arbMqttString, (str) => {
+          const decoded = decodeMqttString(encodeMqttString(str), 0)
+          expect(decoded.ok && decoded.value.value).toBe(str)
+        }),
+        { numRuns: 500 }
+      )
     })
   })
 })
