@@ -227,15 +227,26 @@ function encodeConnect(packet: ConnectPacket, version: ProtocolVersion): Uint8Ar
 // -----------------------------------------------------------------------------
 
 /**
- * The MQTT 3.1.1 CONNACK return code for an MQTT 5.0 CONNACK reason code (§3.2.2.3).
- * Only 0x00 maps to 0x00 (accepted). The input is always read as a 5.0 code, never as a
- * 3.1.1 return code, so every other code refuses: a 5.0 code with a 3.1.1 equivalent maps to
- * it, and any other code is "server unavailable".
+ * The default MQTT 3.1.1 CONNACK return code for an MQTT 5.0 CONNACK reason
+ * code (§3.2.2.3). Only 0x00 maps to 0x00 (accepted). The input is always read
+ * as a 5.0 code, never as a 3.1.1 return code, so every other code refuses:
  *
- * @param reasonCode - an MQTT 5.0 reason code
+ * | 5.0 reason code          | 3.1.1 return code             |
+ * | ------------------------ | ----------------------------- |
+ * | 0x00                     | 0 (accepted)                  |
+ * | 0x84                     | 1 (unacceptable version)      |
+ * | 0x85                     | 2 (identifier rejected)       |
+ * | 0x86                     | 4 (bad user name or password) |
+ * | 0x87, 0x8A, 0x8C         | 5 (not authorized)            |
+ * | any other, 0x80 included | 3 (server unavailable)        |
+ *
+ * Pass `connackReturnCode311` to `MqttWire` or `encodePacket` to choose
+ * another code for a refusal.
+ *
+ * @param reasonCode - an MQTT 5.0 CONNACK reason code
  * @returns the 3.1.1 return code
  */
-function connackReturnCode311(reasonCode: number): number {
+export function defaultConnackReturnCode311(reasonCode: number): number {
   switch (reasonCode) {
     case 0x00: // Success
       return 0x00
@@ -254,6 +265,20 @@ function connackReturnCode311(reasonCode: number): number {
   }
 }
 
+/** The 3.1.1 return code for `reasonCode`: 0 for success, else what `map` gives, from 1 to 5. */
+function connackReturnCode(reasonCode: number, map: (reasonCode: number) => number): number {
+  if (reasonCode === 0x00) {
+    return 0x00
+  }
+  const code = map(reasonCode)
+  requirePacket(
+    Number.isInteger(code) && code >= 1 && code <= 5,
+    `connack 3.1.1 return code for a refusal must be 1 to 5, got ${String(code)}`,
+    "§3.2.2.3"
+  )
+  return code
+}
+
 /**
  * Encode a CONNACK packet to binary format.
  *
@@ -261,7 +286,11 @@ function connackReturnCode311(reasonCode: number): number {
  *
  * @see MQTT 5.0 §3.2
  */
-function encodeConnack(packet: ConnackPacket, version: ProtocolVersion): Uint8Array {
+function encodeConnack(
+  packet: ConnackPacket,
+  version: ProtocolVersion,
+  returnCode311: (reasonCode: number) => number = defaultConnackReturnCode311
+): Uint8Array {
   const writer = new BinaryWriter()
   const tempWriter = new BinaryWriter()
 
@@ -283,7 +312,7 @@ function encodeConnack(packet: ConnackPacket, version: ProtocolVersion): Uint8Ar
   tempWriter.writeUint8(packet.sessionPresent ? 0x01 : 0x00)
   // Reason code
   tempWriter.writeUint8(
-    version === "5.0" ? packet.reasonCode : connackReturnCode311(packet.reasonCode)
+    version === "5.0" ? packet.reasonCode : connackReturnCode(packet.reasonCode, returnCode311)
   )
 
   // Properties (5.0 only)
@@ -810,6 +839,11 @@ export type EncodeOptions = {
    * in DISCONNECT [MQTT-3.14.2-2]. `MqttWire` always encodes as the server.
    */
   readonly sender?: "client" | "server"
+  /**
+   * The 3.1.1 return code, from 1 to 5, for a refusing CONNACK's 5.0 reason
+   * code. Default {@link defaultConnackReturnCode311}. A success is always 0.
+   */
+  readonly connackReturnCode311?: (reasonCode: number) => number
 }
 
 /**
@@ -850,7 +884,7 @@ export function encodePacket(
       )
       return encodeConnect(packet, version)
     case PacketType.CONNACK:
-      return encodeConnack(packet, version)
+      return encodeConnack(packet, version, options.connackReturnCode311)
     case PacketType.PUBLISH:
       return encodePublish(packet, version)
     case PacketType.PUBACK:
