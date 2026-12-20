@@ -12,7 +12,7 @@
  */
 
 import { utf8ByteLength } from "./codec/utf8.js"
-import { decodeError, type DecodeResult, err, ok } from "./types.js"
+import { decodeError, type DecodeResult, err, ok, type ProtocolVersion } from "./types.js"
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -95,23 +95,34 @@ export function validateTopicName(topic: string): DecodeResult<string> {
  * - Multi-level wildcard (#) must be last character and preceded by /
  *
  * @param filter - The topic filter to validate
+ * @param version - On "5.0", a `$share/` filter must be a well-formed shared
+ *   subscription
  * @returns true if valid, false otherwise
  *
  * @see MQTT 5.0 §4.7.1
  */
-export function isValidTopicFilter(filter: string): boolean {
-  return validateTopicFilter(filter).ok
+export function isValidTopicFilter(filter: string, version?: ProtocolVersion): boolean {
+  return validateTopicFilter(filter, version).ok
 }
 
 /**
  * Validates a topic filter with detailed error reporting.
  *
  * @param filter - The topic filter to validate
+ * @param version - On "5.0", a `$share/` filter must be a well-formed shared
+ *   subscription (§4.8.2); MQTT 3.1.1 has no shared subscriptions
  * @returns DecodeResult with the filter or validation error
  *
  * @see MQTT 5.0 §4.7.1
  */
-export function validateTopicFilter(filter: string): DecodeResult<string> {
+export function validateTopicFilter(
+  filter: string,
+  version?: ProtocolVersion
+): DecodeResult<string> {
+  if (version === "5.0" && isSharedSubscription(filter)) {
+    const shared = parseSharedSubscription(filter)
+    return shared.ok ? ok(filter) : err(shared.error)
+  }
   if (filter.length === 0) {
     return err(decodeError("INVALID_TOPIC", "topic filter must not be empty", "§4.7.1"))
   }
@@ -161,7 +172,9 @@ export function validateTopicFilter(filter: string): DecodeResult<string> {
  * @param topicName - The topic name (from PUBLISH)
  * @param topicFilter - The topic filter (from SUBSCRIBE)
  * @returns true if the topic matches the filter; false for a filter
- *   `validateTopicFilter` refuses
+ *   `validateTopicFilter` refuses. A shared subscription's `$share/{group}/`
+ *   prefix is matched literally: unwrap it first with `parseSharedSubscription`
+ *   and match its `topicFilter`
  *
  * @example
  * ```ts
@@ -283,12 +296,8 @@ export function parseSharedSubscription(filter: string): DecodeResult<SharedSubs
   const shareGroup = afterPrefix.slice(0, slashIndex)
   const topicFilter = afterPrefix.slice(slashIndex + 1)
 
-  // Share group must not contain +, #, or /
-  if (
-    shareGroup.includes(WILDCARD_SINGLE) ||
-    shareGroup.includes(WILDCARD_MULTI) ||
-    shareGroup.includes("/")
-  ) {
+  // Share group must not contain + or # (it ends at the first /)
+  if (shareGroup.includes(WILDCARD_SINGLE) || shareGroup.includes(WILDCARD_MULTI)) {
     return err(
       decodeError(
         "INVALID_TOPIC",
