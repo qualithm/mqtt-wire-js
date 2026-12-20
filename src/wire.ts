@@ -292,6 +292,7 @@ function resolveOptions(options: MqttWireOptions): ResolvedWireOptions {
   checkLimit("maximumPacketSize", resolved.maximumPacketSize, 1)
   checkLimit("maximumQueuedBytes", resolved.maximumQueuedBytes, 1)
   checkLimit("topicAliasMaximum", resolved.topicAliasMaximum ?? 0, 0)
+  checkLimit("outboundTopicAliasMaximum", resolved.outboundTopicAliasMaximum, 0)
   checkLimit("maximumUserProperties", resolved.maximumUserProperties, 0)
   checkLimit("maximumPropertyBytes", resolved.maximumPropertyBytes, 0)
   checkLimit("maximumSubscriptionsPerPacket", resolved.maximumSubscriptionsPerPacket, 1)
@@ -1204,7 +1205,8 @@ export class MqttWire {
 
     // Initialize topic alias manager
     this.topicAliases = new TopicAliasManager(
-      this.clientTopicAliasMaximum, // server → client, as the client allows
+      // server → client, as the client allows and no more than the server keeps
+      Math.min(this.clientTopicAliasMaximum, this.options.outboundTopicAliasMaximum),
       this.capabilities.topicAliasMaximum // client → server, as the CONNACK allows
     )
 

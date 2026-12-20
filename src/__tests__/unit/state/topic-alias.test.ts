@@ -189,11 +189,16 @@ describe("TopicAliasManager", () => {
       expect(manager.getOrAssignOutbound("topic3")).toEqual({ alias: 3, sendTopic: true })
     })
 
-    it("returns undefined when all slots used", () => {
+    it("reassigns the least recently used alias, with its new topic, once all are taken", () => {
       const manager = new TopicAliasManager(2, 0)
       manager.getOrAssignOutbound("topic1")
       manager.getOrAssignOutbound("topic2")
-      expect(manager.getOrAssignOutbound("topic3")).toBeUndefined()
+      manager.getOrAssignOutbound("topic1") // topic2 is now the least recently used
+      expect(manager.getOrAssignOutbound("topic3")).toEqual({ alias: 2, sendTopic: true })
+      expect(manager.outbound.get(2)).toBe("topic3")
+      // topic2 lost its alias, so it takes the next least recently used, topic1's.
+      expect(manager.getOrAssignOutbound("topic2")).toEqual({ alias: 1, sendTopic: true })
+      expect(manager.getOrAssignOutbound("topic3")).toEqual({ alias: 2, sendTopic: false })
     })
   })
 
