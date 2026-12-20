@@ -175,6 +175,15 @@ export class QoSFlowTracker {
   }
 
   /**
+   * Forget an outbound flow whose PUBLISH was never sent.
+   *
+   * @param packetId - The flow's packet ID
+   */
+  cancelOutbound(packetId: number): void {
+    this.outbound.delete(packetId)
+  }
+
+  /**
    * Handle PUBREC for outbound QoS 2 (step 2).
    *
    * Transitions flow from awaiting-pubrec to awaiting-pubcomp.

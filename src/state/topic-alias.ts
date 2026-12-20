@@ -232,6 +232,24 @@ export class TopicAliasManager {
   }
 
   /**
+   * Undo an assignment whose PUBLISH was never sent, so the next publish to the
+   * topic sends it in full. Does nothing once the topic maps to another alias.
+   *
+   * @param topic - The topic `getOrAssignOutbound` assigned
+   * @param alias - The alias it assigned
+   */
+  releaseOutbound(topic: string, alias: number): void {
+    if (this.topicToOutboundAlias.get(topic) !== alias) {
+      return
+    }
+    this.topicToOutboundAlias.delete(topic)
+    this.outbound.delete(alias)
+    if (alias === this.nextOutboundAlias - 1) {
+      this.nextOutboundAlias = alias
+    }
+  }
+
+  /**
    * The alias `getOrAssignOutbound` would return for a topic, without
    * assigning one.
    *
