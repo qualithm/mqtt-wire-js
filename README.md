@@ -73,7 +73,9 @@ const server = net.createServer((socket) => {
 
     // The wire has ended the session (a client DISCONNECT, a protocol error or a
     // hook that threw): close the socket too.
-    onDisconnect: () => socket.end()
+    onDisconnect: () => {
+      socket.end()
+    }
   })
 
   // receive() resolves even when a hook throws; a rejection is a bug in the wire,
@@ -214,6 +216,10 @@ looks open. Each wire sees only its own connection, so this part is yours: keep 
 client ID, and call `takeover()` on the old one before you accept the new one.
 
 ```ts
+import * as net from "node:net"
+
+import { MqttWire, PacketType } from "@qualithm/mqtt-wire"
+
 const sessions = new Map<string, MqttWire>()
 
 function serve(socket: net.Socket): void {
@@ -238,7 +244,7 @@ function serve(socket: net.Socket): void {
       socket.end()
     }
   })
-  socket.on("data", (chunk) => void wire.receive(chunk))
+  socket.on("data", (chunk: Buffer) => void wire.receive(chunk))
   socket.on("close", () => wire.reset())
 }
 ```
@@ -340,7 +346,7 @@ plain close otherwise, and drops what was waiting. `onError` gets a `ProtocolErr
 To slow a client down instead, stop reading from the transport while `queuedBytes` is high:
 
 ```ts
-socket.on("data", (chunk) => {
+socket.on("data", (chunk: Buffer) => {
   const handled = wire.receive(chunk)
   if (wire.queuedBytes > 1024 * 1024) {
     socket.pause()
@@ -512,6 +518,7 @@ import {
   decodeVariableByteInteger,
   MqttWire,
   MqttWireError,
+  PacketType,
   ProtocolError,
   type DecodeResult,
   type VarintDecodeValue
@@ -522,9 +529,7 @@ const wire = new MqttWire({
   onSend: (data) => {
     socket.write(data)
   },
-  onConnect: (connect) => ({
-    /* ... */
-  }),
+  onConnect: () => ({ type: PacketType.CONNACK, sessionPresent: false, reasonCode: 0x00 }),
 
   onError: (error) => {
     // A ProtocolError carries an MQTT reason code as well as its code. For

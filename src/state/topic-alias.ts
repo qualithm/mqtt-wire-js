@@ -32,12 +32,12 @@ export class TopicAliasError extends MqttWireError {
  *
  * @example
  * ```ts
- * // Server advertises topicAliasMaximum: 10 in CONNACK
- * const outbound = new TopicAliasMap(10)
+ * // Inbound (client → server): the server's CONNACK allowed topicAliasMaximum 10
+ * const inbound = new TopicAliasMap(10)
  *
- * // Client can assign aliases 1-10 when publishing
- * outbound.set(1, "sensor/temperature")
- * const topic = outbound.get(1) // "sensor/temperature"
+ * // The client's PUBLISH set alias 1; later PUBLISH packets send only the alias
+ * inbound.set(1, "sensor/temperature")
+ * const topic = inbound.get(1) // "sensor/temperature"
  * ```
  */
 export class TopicAliasMap {
