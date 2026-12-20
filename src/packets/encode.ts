@@ -708,6 +708,12 @@ function encodeDisconnect(
     "a server must not send a session expiry interval in disconnect",
     "§3.14.2.2.2"
   )
+  // Only a client sends 0x04 Disconnect with Will Message.
+  requirePacket(
+    sender !== "server" || packet.reasonCode !== 0x04,
+    "a server must not send disconnect reason code 0x04",
+    "§3.14.2.1"
+  )
 
   // 5.0 DISCONNECT
   const tempWriter = new BinaryWriter()
