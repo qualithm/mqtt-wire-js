@@ -16,7 +16,11 @@ import type {
   UnsubackPacket,
   UnsubscribePacket
 } from "../../../packets/types.js"
-import type { ConnackReasonCode, PubackReasonCode } from "../../../reason-codes.js"
+import type {
+  ConnackReasonCode,
+  PubackReasonCode,
+  ServerDisconnectReasonCode
+} from "../../../reason-codes.js"
 import { type PacketIdAllocator, PacketIdExhaustedError } from "../../../state/packet-id.js"
 import type { QoSFlowTracker } from "../../../state/qos-flow.js"
 import { TopicAliasError } from "../../../state/topic-alias.js"
@@ -614,6 +618,40 @@ describe("MqttWire (Server-Side)", () => {
       expect(sentPackets.length).toBe(initialPackets + 1)
     })
 
+    it("never sets DUP on a QoS 0 or a first QoS 1 or 2 send [MQTT-3.3.1-2]", async () => {
+      const { wire, sentPackets } = createWire()
+      await connectClient(wire)
+      const before = sentPackets.length
+
+      for (const qos of [0, 1, 2] as const) {
+        await wire.publish("test/topic", new Uint8Array([1]), { qos })
+      }
+
+      const firstBytes = sentPackets.slice(before).map((packet) => packet[0] & 0x08)
+      expect(firstBytes).toEqual([0, 0, 0])
+    })
+
+    it("drops a caller's topic alias when the client allows none", async () => {
+      const { wire, sentPackets } = createWire()
+      await connectClient(wire)
+      const before = sentPackets.length
+
+      await wire.publish("test/topic", new Uint8Array([1]), {
+        properties: { topicAlias: 9, contentType: "text/plain" }
+      })
+
+      const sent = decodePacket(sentPackets[before], "5.0")
+      const packet = sent.ok ? sent.value.packet : undefined
+      expect(packet).toMatchObject({
+        type: PacketType.PUBLISH,
+        topic: "test/topic",
+        properties: { contentType: "text/plain" }
+      })
+      expect(packet?.type === PacketType.PUBLISH && packet.properties).not.toHaveProperty(
+        "topicAlias"
+      )
+    })
+
     it("throws StateError when not connected", async () => {
       const { wire } = createWire()
 
@@ -1094,16 +1132,44 @@ describe("MqttWire (Server-Side)", () => {
   })
 
   describe("AUTH packet", () => {
-    it("handles AUTH packet without error", async () => {
-      const { wire } = createWire()
+    it.each([
+      ["no authentication method", {}, 0x82, "AUTH without an authentication method"],
+      [
+        "an authentication method",
+        { properties: { authenticationMethod: "SCRAM-SHA-256" } },
+        0x87,
+        "authentication method SCRAM-SHA-256 is unsupported"
+      ]
+    ] as const)(
+      "ends the session after a CONNECT with %s, with DISCONNECT 0x%s",
+      async (_name, connect, reasonCode, message) => {
+        const onError = vi.fn()
+        const { wire, sentPackets } = createWire({ onError })
+        await connectClient(wire, connect)
+        const before = sentPackets.length
+
+        await wire.receive(new Uint8Array([0xf0, 0x02, 0x19, 0x00])) // AUTH, re-authenticate
+
+        expect(sentPackets.slice(before).map(decodeSent)).toEqual([
+          expect.objectContaining({ type: PacketType.DISCONNECT, reasonCode })
+        ])
+        expect(onError).toHaveBeenCalledWith(
+          expect.objectContaining({ reasonCode, message: expect.stringContaining(message) })
+        )
+        expect(wire.isConnected).toBe(false)
+      }
+    )
+
+    it("forgets the authentication method when the wire is reset", async () => {
+      const onError = vi.fn()
+      const { wire } = createWire({ onError })
+      await connectClient(wire, { properties: { authenticationMethod: "SCRAM-SHA-256" } })
+      wire.reset()
       await connectClient(wire)
 
-      // AUTH packet - not implemented so should be silently handled
-      const auth = new Uint8Array([0xf0, 0x02, 0x00, 0x00]) // AUTH with success
-      await wire.receive(auth)
+      await wire.receive(new Uint8Array([0xf0, 0x02, 0x19, 0x00]))
 
-      // Should not disconnect or error
-      expect(wire.isConnected).toBe(true)
+      expect(onError).toHaveBeenCalledWith(expect.objectContaining({ reasonCode: 0x82 }))
     })
   })
 })
@@ -4108,6 +4174,34 @@ describe("batchReplies", () => {
     ])
   })
 
+  it("settles a publish made while a hook is pending with its own onSend call", async () => {
+    let release: () => void = () => undefined
+    const hookDone = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const { wire, onSend, sentPackets } = createWire(
+      { onPublish: async () => hookDone },
+      { ...unlimited, batchReplies: true, pubackAfterDelivery: true }
+    )
+    await connectClient(wire)
+    onSend.mockClear()
+    sentPackets.length = 0
+
+    const receiving = wire.receive(chunk([{ type: PacketType.PINGREQ }, publish(1)]))
+    await Promise.resolve()
+    const sent = wire.publish("cmd", new Uint8Array([7]), { qos: 1 })
+    await sent
+    // The publish went out on its own, before the chunk's replies.
+    expect(onSend).toHaveBeenCalledTimes(1)
+    expect(decodeAll(sentPackets[0]).map((packet) => packet.type)).toEqual([PacketType.PUBLISH])
+
+    onSend.mockRejectedValueOnce(new Error("socket closed"))
+    await expect(wire.publish("cmd", new Uint8Array([8]))).rejects.toThrow("socket closed")
+
+    release()
+    await receiving
+  })
+
   it("sends one onSend call per reply when off", async () => {
     const { wire, onSend } = createWire({}, unlimited)
     await connectClient(wire)
@@ -4431,7 +4525,7 @@ describe("MqttWire client limits from CONNECT", () => {
     await connectClient(wire)
 
     expect(wire.receiveMaximum).toBe(65535)
-    expect(wire.maximumPacketSize).toBe(268435455)
+    expect(wire.maximumPacketSize).toBe(268435460)
     expect(await wire.publish("t", payload, { qos: 1 })).toBe(1)
     expect(await wire.publish("t", payload, { qos: 1 })).toBe(2)
     await expect(wire.publish("t", new Uint8Array(1000), { qos: 1 })).resolves.toBe(3)
@@ -4442,7 +4536,7 @@ describe("MqttWire client limits from CONNECT", () => {
     await connectClient(wire, { protocolVersion: "3.1.1" })
 
     expect(wire.receiveMaximum).toBe(65535)
-    expect(wire.maximumPacketSize).toBe(268435455)
+    expect(wire.maximumPacketSize).toBe(268435460)
     await expect(wire.publish("t", new Uint8Array(1000), { qos: 1 })).resolves.toBe(1)
   })
 })
@@ -4764,6 +4858,27 @@ describe("MqttWire refuses packets a server must not send", () => {
     await wire.disconnect()
     expect(wire.connectionState).toBe("disconnected")
   })
+
+  it.each([
+    ["0x04, which only a client sends", 0x04, "INVALID_PACKET"],
+    ["0x86, which DISCONNECT can't carry", 0x86, "INVALID_PACKET"]
+  ])("keeps the session when disconnect() is given %s", async (_name, reasonCode, code) => {
+    const { wire, onSend } = createWire()
+    await receivePacket(wire, {
+      type: PacketType.CONNECT,
+      protocolVersion: "5.0",
+      clientId: "c",
+      cleanStart: true,
+      keepAlive: 0
+    })
+    onSend.mockClear()
+
+    await expect(
+      wire.disconnect(reasonCode as unknown as ServerDisconnectReasonCode)
+    ).rejects.toMatchObject({ name: "MqttWireError", code })
+    expect(wire.isConnected).toBe(true)
+    expect(onSend).not.toHaveBeenCalled()
+  })
 })
 
 describe("MqttWire keepalive measures packets from the client [MQTT-3.1.2-22]", () => {
@@ -4933,10 +5048,12 @@ describe("MqttWire CONNECTs that don't decode", () => {
     expect(error).toMatchObject({ reasonCode: 0x81, code: "MALFORMED_PACKET" })
   })
 
-  it("answers a 5.0 CONNECT that breaks the protocol with a 5.0 CONNACK 0x82", async () => {
-    // Receive Maximum 0
+  it.each([
+    ["Receive Maximum 0", [0x03, 0x21, 0x00, 0x00]],
+    ["Maximum Packet Size 0", [0x05, 0x27, 0x00, 0x00, 0x00, 0x00]]
+  ])("answers a 5.0 CONNECT with %s with a 5.0 CONNACK 0x82", async (_name, properties) => {
     const { sent, error } = await refused(
-      connectBytes(...MQTT, 0x05, 0x02, 0x00, 0x3c, 0x03, 0x21, 0x00, 0x00, 0x00, 0x01, 0x63)
+      connectBytes(...MQTT, 0x05, 0x02, 0x00, 0x3c, ...properties, 0x00, 0x01, 0x63)
     )
     expect(sent).toEqual([[0x20, 0x03, 0x00, 0x82, 0x00]])
     expect(error).toMatchObject({ reasonCode: 0x82, code: "PROTOCOL_ERROR" })
@@ -5081,6 +5198,33 @@ describe("MqttWire reason codes outside the packet's table", () => {
       reasonCode: 0x97
     })
     expect(packetIds.isInUse(packetId ?? 0)).toBe(false)
+  })
+
+  it("holds no packet ID, flow or topic alias for a publish whose send throws", async () => {
+    const { wire, sentPackets, onSend } = createWire({}, { topicAliasMaximum: 5 })
+    await connectClient(wire, { properties: { topicAliasMaximum: 5 } })
+    const { packetIds, qosFlows } = wire as unknown as {
+      packetIds: PacketIdAllocator
+      qosFlows: { outboundCount: number }
+    }
+    onSend.mockRejectedValueOnce(new Error("socket closed"))
+
+    await expect(wire.publish("t/a", new Uint8Array([1]), { qos: 1 })).rejects.toThrow(
+      "socket closed"
+    )
+    expect(packetIds.count).toBe(0)
+    expect(qosFlows.outboundCount).toBe(0)
+
+    const before = sentPackets.length
+    await wire.publish("t/a", new Uint8Array([2]), { qos: 1 })
+    expect(packetIds.count).toBe(1)
+    const sent = decodePacket(sentPackets[before], "5.0")
+    // The retry sends the full topic, since the client never saw the alias assigned.
+    expect(sent.ok && sent.value.packet).toMatchObject({
+      type: PacketType.PUBLISH,
+      topic: "t/a",
+      properties: { topicAlias: 1 }
+    })
   })
 })
 
@@ -5985,5 +6129,131 @@ describe("MqttWire inbound topic aliases across a QoS 2 flow [§3.3.2.3.4]", () 
 
     expect(onPublish).not.toHaveBeenCalled()
     expect([...sentPackets[sentPackets.length - 1]]).toEqual([0xe0, 0x01, 0x94])
+  })
+})
+
+describe("MqttWire empty client IDs", () => {
+  it("refuses an empty 3.1.1 client ID without clean session with 0x02, before onConnect [MQTT-3.1.3-8]", async () => {
+    const onDisconnect = vi.fn()
+    const { wire, onConnect, sentPackets } = createWire({ onDisconnect })
+    await connectClient(wire, { protocolVersion: "3.1.1", clientId: "", cleanStart: false })
+
+    expect(onConnect).not.toHaveBeenCalled()
+    expect(sentPackets.map((bytes) => [...bytes])).toEqual([[0x20, 0x02, 0x00, 0x02]])
+    expect(wire.connectionState).toBe("disconnected")
+    expect(onDisconnect).toHaveBeenCalledWith(
+      undefined,
+      expect.objectContaining({ reasonCode: 0x85, code: "CONNECTION_REFUSED" })
+    )
+  })
+
+  it("accepts an empty 3.1.1 client ID with clean session, and keeps the ID the client sent", async () => {
+    const { wire } = createWire({
+      onConnect: () => ({
+        type: PacketType.CONNACK,
+        sessionPresent: false,
+        reasonCode: 0x00,
+        properties: { assignedClientIdentifier: "assigned" }
+      })
+    })
+    await connectClient(wire, { protocolVersion: "3.1.1", clientId: "", cleanStart: true })
+
+    expect(wire.isConnected).toBe(true)
+    // A 3.1.1 CONNACK carries no properties, so the client never learns "assigned".
+    expect(wire.clientId).toBe("")
+  })
+
+  it("assigns a 5.0 client ID with assignClientId when onConnect gives none [MQTT-3.2.2-16]", async () => {
+    const { wire, sentPackets } = createWire({}, { assignClientId: () => "made-up" })
+    await connectClient(wire, { clientId: "" })
+
+    expect(wire.clientId).toBe("made-up")
+    const connack = decodePacket(sentPackets[0], "5.0")
+    expect(connack.ok && connack.value.packet).toMatchObject({
+      type: PacketType.CONNACK,
+      reasonCode: 0x00,
+      properties: { assignedClientIdentifier: "made-up" }
+    })
+  })
+
+  it("keeps the 5.0 client ID onConnect assigned over assignClientId", async () => {
+    const { wire } = createWire(
+      {
+        onConnect: () => ({
+          type: PacketType.CONNACK,
+          sessionPresent: false,
+          reasonCode: 0x00,
+          properties: { assignedClientIdentifier: "from-hook" }
+        })
+      },
+      { assignClientId: () => "made-up" }
+    )
+    await connectClient(wire, { clientId: "" })
+    expect(wire.clientId).toBe("from-hook")
+  })
+
+  it("refuses an empty 5.0 client ID with a TypeError when nothing assigns one", async () => {
+    const onDisconnect = vi.fn()
+    const { wire, sentPackets } = createWire({ onDisconnect })
+    await connectClient(wire, { clientId: "" })
+
+    expect(wire.connectionState).toBe("disconnected")
+    expect(sentPackets.map((bytes) => [...bytes])).toEqual([[0x20, 0x03, 0x00, 0x80, 0x00]])
+    expect(onDisconnect).toHaveBeenCalledWith(undefined, expect.any(TypeError))
+  })
+})
+
+describe("MqttWire outbound topic aliases", () => {
+  async function publishedAliases(
+    options: MqttWireOptions,
+    topics: string[]
+  ): Promise<{ topic: string; alias: number | undefined }[]> {
+    const { wire, sentPackets } = createWire({}, options)
+    await connectClient(wire, { properties: { topicAliasMaximum: 65535 } })
+    const before = sentPackets.length
+    for (const topic of topics) {
+      await wire.publish(topic, new Uint8Array([1]))
+    }
+    return sentPackets.slice(before).map((bytes) => {
+      const decoded = decodePacket(bytes, "5.0")
+      if (!decoded.ok || decoded.value.packet.type !== PacketType.PUBLISH) {
+        throw new Error("sent something other than a PUBLISH")
+      }
+      return {
+        topic: decoded.value.packet.topic,
+        alias: decoded.value.packet.properties?.topicAlias
+      }
+    })
+  }
+
+  it("keeps at most 16 aliases by default, however many the client allows", async () => {
+    const topics = Array.from({ length: 1000 }, (_, i) => `cmd/${String(i)}`)
+    const sent = await publishedAliases({}, topics)
+    expect(sent.every(({ topic, alias }) => topic !== "" && alias !== undefined)).toBe(true)
+    expect(Math.max(...sent.map(({ alias }) => alias ?? 0))).toBe(16)
+  })
+
+  it("sends an aliased topic by alias alone until its alias is reassigned", async () => {
+    const sent = await publishedAliases({ outboundTopicAliasMaximum: 2 }, ["a", "b", "a", "c", "b"])
+    expect(sent).toEqual([
+      { topic: "a", alias: 1 },
+      { topic: "b", alias: 2 },
+      { topic: "", alias: 1 },
+      { topic: "c", alias: 2 }, // b was least recently used
+      { topic: "b", alias: 1 } // a was then least recently used
+    ])
+  })
+
+  it("sends no topic alias when outboundTopicAliasMaximum is 0", async () => {
+    const sent = await publishedAliases({ outboundTopicAliasMaximum: 0 }, ["a", "a"])
+    expect(sent).toEqual([
+      { topic: "a", alias: undefined },
+      { topic: "a", alias: undefined }
+    ])
+  })
+
+  it("refuses a negative or fractional outboundTopicAliasMaximum", () => {
+    expect(() => createWire({}, { outboundTopicAliasMaximum: -1 })).toThrow(RangeError)
+    expect(() => createWire({}, { outboundTopicAliasMaximum: 1.5 })).toThrow(RangeError)
   })
 })

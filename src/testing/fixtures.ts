@@ -6,6 +6,7 @@
  *
  * @example
  * ```ts
+ * import { decodePacket, encodePacket } from "@qualithm/mqtt-wire"
  * import { fixtures } from "@qualithm/mqtt-wire/testing"
  *
  * for (const { packet, version, bytes } of fixtures.connect) {

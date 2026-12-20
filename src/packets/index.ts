@@ -42,7 +42,7 @@ export type {
 } from "./types.js"
 
 // Encoding
-export { type EncodeOptions, encodePacket } from "./encode.js"
+export { defaultConnackReturnCode311, type EncodeOptions, encodePacket } from "./encode.js"
 
 // Decoding
 export { type DecodedPacket, decodePacket } from "./decode.js"

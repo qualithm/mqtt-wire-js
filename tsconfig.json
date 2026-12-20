@@ -1,4 +1,9 @@
 {
+  "compilerOptions": {
+    "paths": {
+      "@qualithm/mqtt-wire": ["./src/index.ts"]
+    }
+  },
   "files": [],
   "references": [
     {

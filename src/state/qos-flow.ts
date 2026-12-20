@@ -37,15 +37,16 @@ export type AckResult = {
 /**
  * Tracks QoS message flows for reliable delivery.
  *
- * Maintains separate maps for outbound (client→server) and inbound
- * (server→client) flows. Enforces receive maximum for flow control.
+ * Directions are the server's, since `MqttWire` is one: outbound flows are
+ * server → client and inbound flows client → server. Keeps a map for each,
+ * and caps outbound flows at the client's Receive Maximum.
  *
  * @example
  * ```ts
  * const tracker = new QoSFlowTracker(65535)
  *
  * // Start QoS 1 outbound flow
- * tracker.startOutbound(publishPacket, Date.now())
+ * tracker.startQoS1Outbound(publishPacket, Date.now())
  *
  * // Process PUBACK
  * const result = tracker.handlePuback(pubackPacket)
@@ -93,7 +94,7 @@ export class QoSFlowTracker {
   }
 
   // ---------------------------------------------------------------------------
-  // Outbound Flows (Client → Server)
+  // Outbound Flows (Server → Client)
   // ---------------------------------------------------------------------------
 
   /**
@@ -175,6 +176,15 @@ export class QoSFlowTracker {
   }
 
   /**
+   * Forget an outbound flow whose PUBLISH was never sent.
+   *
+   * @param packetId - The flow's packet ID
+   */
+  cancelOutbound(packetId: number): void {
+    this.outbound.delete(packetId)
+  }
+
+  /**
    * Handle PUBREC for outbound QoS 2 (step 2).
    *
    * Transitions flow from awaiting-pubrec to awaiting-pubcomp.
@@ -253,7 +263,7 @@ export class QoSFlowTracker {
   }
 
   // ---------------------------------------------------------------------------
-  // Inbound Flows (Server → Client)
+  // Inbound Flows (Client → Server)
   // ---------------------------------------------------------------------------
 
   /**

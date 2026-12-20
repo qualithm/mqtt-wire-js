@@ -114,6 +114,14 @@ describe("encodePacket refuses invalid packets", () => {
     expect(encodePacket(packet, "5.0", { sender: "client" }).length).toBeGreaterThan(2)
     expect(encodePacket(packet, "5.0").length).toBeGreaterThan(2)
   })
+
+  it("a server's DISCONNECT with 0x04, which only a client sends [§3.14.2.1]", () => {
+    const packet: MqttPacket = { type: PacketType.DISCONNECT, reasonCode: 0x04 }
+    expect(() => encodePacket(packet, "5.0", { sender: "server" })).toThrow(EncodeError)
+    expect(encodePacket(packet, "5.0", { sender: "client" })).toEqual(
+      new Uint8Array([0xe0, 0x01, 0x04])
+    )
+  })
 })
 
 describe("encodePacket CONNECT version", () => {

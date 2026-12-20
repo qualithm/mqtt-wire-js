@@ -9,7 +9,7 @@
  * import { connect, publish, subscribe } from "@qualithm/mqtt-wire/testing"
  *
  * const connectPacket = connect().clientId("test").cleanStart().build()
- * const publishPacket = publish("sensors/temp").payload("22.5").qos(1).build()
+ * const publishPacket = publish("sensors/temp").payload("22.5").qos(1).packetId(1).build()
  * const subPacket = subscribe(1).topic("sensors/#", 1).build()
  * ```
  *
@@ -699,7 +699,7 @@ export class SubscribeBuilder {
     return {
       type: PacketType.SUBSCRIBE,
       packetId: this._packetId,
-      subscriptions: this._subscriptions,
+      subscriptions: [...this._subscriptions],
       ...(this._properties !== undefined && { properties: this._properties })
     }
   }
@@ -766,7 +766,7 @@ export class SubackBuilder {
     return {
       type: PacketType.SUBACK,
       packetId: this._packetId,
-      reasonCodes: this._reasonCodes,
+      reasonCodes: [...this._reasonCodes],
       ...(this._properties !== undefined && { properties: this._properties })
     }
   }
@@ -821,7 +821,7 @@ export class UnsubscribeBuilder {
     return {
       type: PacketType.UNSUBSCRIBE,
       packetId: this._packetId,
-      topicFilters: this._topicFilters,
+      topicFilters: [...this._topicFilters],
       ...(this._properties !== undefined && { properties: this._properties })
     }
   }
@@ -886,7 +886,7 @@ export class UnsubackBuilder {
     return {
       type: PacketType.UNSUBACK,
       packetId: this._packetId,
-      ...(this._reasonCodes !== undefined && { reasonCodes: this._reasonCodes }),
+      ...(this._reasonCodes !== undefined && { reasonCodes: [...this._reasonCodes] }),
       ...(this._properties !== undefined && { properties: this._properties })
     }
   }

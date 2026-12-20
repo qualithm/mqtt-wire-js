@@ -33,6 +33,7 @@ export type {
   DisconnectReasonCode,
   PubackReasonCode,
   PubrelReasonCode,
+  ServerDisconnectReasonCode,
   SubackReasonCode,
   UnsubackReasonCode
 } from "./reason-codes.js"
@@ -51,6 +52,7 @@ export {
 export {
   DEFAULT_MAXIMUM_PACKET_SIZE,
   DEFAULT_RECEIVE_MAXIMUM,
+  MAX_KEEP_ALIVE,
   MAX_PACKET_ID,
   MAX_PACKET_SIZE,
   MAX_TOPIC_ALIAS,
@@ -135,7 +137,7 @@ export type {
   WillMessage,
   WillProperties
 } from "./packets/index.js"
-export { decodePacket, encodePacket } from "./packets/index.js"
+export { decodePacket, defaultConnackReturnCode311, encodePacket } from "./packets/index.js"
 
 // Topic utilities
 export type { SharedSubscription } from "./topic.js"
@@ -181,7 +183,8 @@ export type {
   QoS2InboundState,
   QoS2OutboundFlow,
   QoS2OutboundState,
-  QoSFlow
+  QoSFlow,
+  SessionExpiryKeeper
 } from "./state/index.js"
 export {
   DEFAULT_WIRE_OPTIONS,

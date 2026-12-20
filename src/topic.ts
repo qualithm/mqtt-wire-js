@@ -11,7 +11,8 @@
  * @packageDocumentation
  */
 
-import { decodeError, type DecodeResult, err, ok } from "./types.js"
+import { utf8ByteLength } from "./codec/utf8.js"
+import { decodeError, type DecodeResult, err, ok, type ProtocolVersion } from "./types.js"
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -48,23 +49,7 @@ export const SHARED_SUBSCRIPTION_PREFIX = "$share/"
  * @see MQTT 5.0 §4.7.1
  */
 export function isValidTopicName(topic: string): boolean {
-  // Must have at least 1 character
-  if (topic.length === 0) {
-    return false
-  }
-
-  // Check UTF-8 byte length
-  const byteLength = new TextEncoder().encode(topic).length
-  if (byteLength > MAX_TOPIC_LENGTH) {
-    return false
-  }
-
-  // Must not contain wildcards
-  if (topic.includes(WILDCARD_SINGLE) || topic.includes(WILDCARD_MULTI)) {
-    return false
-  }
-
-  return true
+  return validateTopicName(topic).ok
 }
 
 /**
@@ -80,9 +65,13 @@ export function validateTopicName(topic: string): DecodeResult<string> {
     return err(decodeError("INVALID_TOPIC", "topic name must not be empty", "§4.7.1"))
   }
 
-  const byteLength = new TextEncoder().encode(topic).length
+  const byteLength = utf8ByteLength(topic)
   if (byteLength > MAX_TOPIC_LENGTH) {
     return err(decodeError("INVALID_TOPIC", "topic name exceeds maximum length", "§4.7.1"))
+  }
+
+  if (topic.includes("\u0000")) {
+    return err(decodeError("INVALID_TOPIC", "topic name must not contain u+0000", "§4.7.3"))
   }
 
   if (topic.includes(WILDCARD_SINGLE)) {
@@ -110,62 +99,39 @@ export function validateTopicName(topic: string): DecodeResult<string> {
  * - Multi-level wildcard (#) must be last character and preceded by /
  *
  * @param filter - The topic filter to validate
+ * @param version - On "5.0", a `$share/` filter must be a well-formed shared
+ *   subscription
  * @returns true if valid, false otherwise
  *
  * @see MQTT 5.0 §4.7.1
  */
-export function isValidTopicFilter(filter: string): boolean {
-  // Must have at least 1 character
-  if (filter.length === 0) {
-    return false
-  }
-
-  // Check UTF-8 byte length
-  const byteLength = new TextEncoder().encode(filter).length
-  if (byteLength > MAX_TOPIC_LENGTH) {
-    return false
-  }
-
-  const levels = filter.split("/")
-
-  for (let i = 0; i < levels.length; i++) {
-    const level = levels[i]
-
-    // Check for # wildcard
-    if (level.includes(WILDCARD_MULTI)) {
-      // # must be standalone (whole level)
-      if (level !== WILDCARD_MULTI) {
-        return false
-      }
-      // # must be the last level
-      if (i !== levels.length - 1) {
-        return false
-      }
-    }
-
-    // Check for + wildcard - must occupy entire level
-    if (level.includes(WILDCARD_SINGLE) && level !== WILDCARD_SINGLE) {
-      return false
-    }
-  }
-
-  return true
+export function isValidTopicFilter(filter: string, version?: ProtocolVersion): boolean {
+  return validateTopicFilter(filter, version).ok
 }
 
 /**
  * Validates a topic filter with detailed error reporting.
  *
  * @param filter - The topic filter to validate
+ * @param version - On "5.0", a `$share/` filter must be a well-formed shared
+ *   subscription (§4.8.2); MQTT 3.1.1 has no shared subscriptions
  * @returns DecodeResult with the filter or validation error
  *
  * @see MQTT 5.0 §4.7.1
  */
-export function validateTopicFilter(filter: string): DecodeResult<string> {
+export function validateTopicFilter(
+  filter: string,
+  version?: ProtocolVersion
+): DecodeResult<string> {
+  if (version === "5.0" && isSharedSubscription(filter)) {
+    const shared = parseSharedSubscription(filter)
+    return shared.ok ? ok(filter) : err(shared.error)
+  }
   if (filter.length === 0) {
     return err(decodeError("INVALID_TOPIC", "topic filter must not be empty", "§4.7.1"))
   }
 
-  const byteLength = new TextEncoder().encode(filter).length
+  const byteLength = utf8ByteLength(filter)
   if (byteLength > MAX_TOPIC_LENGTH) {
     return err(decodeError("INVALID_TOPIC", "topic filter exceeds maximum length", "§4.7.1"))
   }
@@ -209,7 +175,10 @@ export function validateTopicFilter(filter: string): DecodeResult<string> {
  *
  * @param topicName - The topic name (from PUBLISH)
  * @param topicFilter - The topic filter (from SUBSCRIBE)
- * @returns true if the topic matches the filter
+ * @returns true if the topic matches the filter; false for a filter
+ *   `validateTopicFilter` refuses. A shared subscription's `$share/{group}/`
+ *   prefix is matched literally: unwrap it first with `parseSharedSubscription`
+ *   and match its `topicFilter`
  *
  * @example
  * ```ts
@@ -222,6 +191,9 @@ export function validateTopicFilter(filter: string): DecodeResult<string> {
  * @see MQTT 5.0 §4.7.2
  */
 export function topicMatches(topicName: string, topicFilter: string): boolean {
+  if (!isValidTopicFilter(topicFilter)) {
+    return false
+  }
   // $-prefixed topics don't match wildcards at root level
   // e.g., $SYS/broker/clients doesn't match +/broker/clients or #
   if (topicName.startsWith("$")) {
@@ -328,12 +300,8 @@ export function parseSharedSubscription(filter: string): DecodeResult<SharedSubs
   const shareGroup = afterPrefix.slice(0, slashIndex)
   const topicFilter = afterPrefix.slice(slashIndex + 1)
 
-  // Share group must not contain +, #, or /
-  if (
-    shareGroup.includes(WILDCARD_SINGLE) ||
-    shareGroup.includes(WILDCARD_MULTI) ||
-    shareGroup.includes("/")
-  ) {
+  // Share group must not contain + or # (it ends at the first /)
+  if (shareGroup.includes(WILDCARD_SINGLE) || shareGroup.includes(WILDCARD_MULTI)) {
     return err(
       decodeError(
         "INVALID_TOPIC",

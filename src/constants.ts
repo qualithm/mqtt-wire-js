@@ -258,19 +258,17 @@ export const MAX_VARIABLE_BYTE_INTEGER = 268_435_455
 export const MAX_VARIABLE_BYTE_INTEGER_LENGTH = 4
 
 /**
- * Maximum packet size (256 MB).
+ * The largest packet the protocol allows, in bytes, header included: a type
+ * byte, a 4-byte remaining length and the largest remaining length.
  *
- * This is the theoretical maximum based on the variable byte integer
- * encoding. Actual limits are often much smaller (e.g., 128 KB).
- *
- * @see MQTT 5.0 §1.5.5, §3.1.2.11.4
+ * @see MQTT 5.0 §1.5.5, §2.1.4
  */
-export const MAX_PACKET_SIZE = MAX_VARIABLE_BYTE_INTEGER + 1
+export const MAX_PACKET_SIZE = 1 + MAX_VARIABLE_BYTE_INTEGER_LENGTH + MAX_VARIABLE_BYTE_INTEGER
 
 /**
- * Default maximum packet size if not specified by server.
+ * Maximum packet size when none is set: the protocol's own limit.
  *
- * @see MQTT 5.0 §3.1.2.11.4
+ * @see MQTT 5.0 §3.1.2.11.4, §3.2.2.3.6
  */
 export const DEFAULT_MAXIMUM_PACKET_SIZE = MAX_PACKET_SIZE
 
@@ -301,3 +299,10 @@ export const MIN_PACKET_ID = 1
  * @see MQTT 5.0 §3.3.2.3.4
  */
 export const MAX_TOPIC_ALIAS = 65_535
+
+/**
+ * Maximum keep alive, in seconds (16-bit unsigned).
+ *
+ * @see MQTT 5.0 §3.1.2.10, §3.2.2.3.14
+ */
+export const MAX_KEEP_ALIVE = 65_535

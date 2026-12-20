@@ -4,6 +4,7 @@
  * Tests topic name/filter validation, matching, and shared subscriptions per §4.7, §4.8.
  */
 
+import fc from "fast-check"
 import { describe, expect, it } from "vitest"
 
 import {
@@ -491,5 +492,79 @@ describe("topic", () => {
         expect(joinTopicLevels(parseTopicLevels(topic))).toBe(topic)
       }
     })
+  })
+
+  describe("topicMatches on invalid filters and against a reference", () => {
+    it.each(["a/#/b", "a/b#", "a/+b", ""])("never matches the invalid filter %j", (filter) => {
+      expect(topicMatches("a/x", filter)).toBe(false)
+      expect(topicMatches("a/x/b", filter)).toBe(false)
+    })
+
+    /** The matching rule of §4.7, level by level, for valid names and filters. */
+    function reference(name: string, filter: string): boolean {
+      const names = name.split("/")
+      const filters = filter.split("/")
+      if (name.startsWith("$") && (filters[0] === "+" || filters[0] === "#")) {
+        return false
+      }
+      for (let i = 0; i < filters.length; i++) {
+        if (filters[i] === "#") {
+          return true
+        }
+        if (i >= names.length || (filters[i] !== "+" && filters[i] !== names[i])) {
+          return false
+        }
+      }
+      return names.length === filters.length
+    }
+
+    const level = fc.constantFrom("a", "b", "", "$x")
+    const name = fc.array(level, { minLength: 1, maxLength: 4 }).map((parts) => parts.join("/"))
+    const filter = fc
+      .tuple(
+        fc.array(fc.constantFrom("a", "b", "", "+", "$x"), { minLength: 1, maxLength: 4 }),
+        fc.boolean()
+      )
+      .map(([parts, multi]) => [...parts, ...(multi ? ["#"] : [])].join("/"))
+
+    it("agrees with the reference matcher on valid names and filters", () => {
+      fc.assert(
+        fc.property(name, filter, (n, f) => {
+          fc.pre(isValidTopicName(n) && isValidTopicFilter(f))
+          expect(topicMatches(n, f)).toBe(reference(n, f))
+        }),
+        { numRuns: 2000 }
+      )
+    })
+  })
+
+  describe("shared subscription filters [§4.8.2]", () => {
+    it.each(["$share//x", "$share/g", "$share/g/", "$share/g+/x", "$share/g/a/#/b"])(
+      "refuses the malformed shared filter %j on MQTT 5.0",
+      (filter) => {
+        expect(validateTopicFilter(filter, "5.0").ok).toBe(false)
+        expect(isValidTopicFilter(filter, "5.0")).toBe(false)
+      }
+    )
+
+    it("accepts a well-formed shared filter on MQTT 5.0, and treats $share literally on 3.1.1", () => {
+      expect(validateTopicFilter("$share/g/sport/#", "5.0")).toEqual({
+        ok: true,
+        value: "$share/g/sport/#"
+      })
+      expect(isValidTopicFilter("$share/g", "3.1.1")).toBe(true)
+      expect(isValidTopicFilter("$share/g")).toBe(true)
+    })
+
+    it("matches a topic through the unwrapped shared filter", () => {
+      const shared = parseSharedSubscription("$share/g/sport/+/score")
+      expect(shared.ok && topicMatches("sport/tennis/score", shared.value.topicFilter)).toBe(true)
+      expect(topicMatches("sport/tennis/score", "$share/g/sport/+/score")).toBe(false)
+    })
+  })
+
+  it("refuses a topic name holding U+0000 [§4.7.3]", () => {
+    expect(validateTopicName("a\u0000b").ok).toBe(false)
+    expect(isValidTopicName("a\u0000b")).toBe(false)
   })
 })

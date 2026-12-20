@@ -32,12 +32,12 @@ export class TopicAliasError extends MqttWireError {
  *
  * @example
  * ```ts
- * // Server advertises topicAliasMaximum: 10 in CONNACK
- * const outbound = new TopicAliasMap(10)
+ * // Inbound (client → server): the server's CONNACK allowed topicAliasMaximum 10
+ * const inbound = new TopicAliasMap(10)
  *
- * // Client can assign aliases 1-10 when publishing
- * outbound.set(1, "sensor/temperature")
- * const topic = outbound.get(1) // "sensor/temperature"
+ * // The client's PUBLISH set alias 1; later PUBLISH packets send only the alias
+ * inbound.set(1, "sensor/temperature")
+ * const topic = inbound.get(1) // "sensor/temperature"
  * ```
  */
 export class TopicAliasMap {
@@ -215,20 +215,48 @@ export class TopicAliasManager {
    * Get or assign an outbound alias for a topic.
    *
    * Returns existing alias if topic is already mapped, or assigns a new
-   * alias if slots are available. Returns undefined if aliases are disabled
-   * or all slots are used.
+   * alias, reassigning the least recently used one once every alias is taken.
+   * Returns undefined if aliases are disabled.
    *
    * @param topic - Topic to get/assign alias for
    * @returns Object with alias and whether topic should be sent
    */
   getOrAssignOutbound(topic: string): OutboundAliasResult | undefined {
     const result = this.peekOutbound(topic)
-    if (result?.sendTopic === true) {
-      this.nextOutboundAlias++
-      this.outbound.set(result.alias, topic)
-      this.topicToOutboundAlias.set(topic, result.alias)
+    if (result === undefined) {
+      return undefined
     }
+    if (result.sendTopic) {
+      const evicted = this.outbound.get(result.alias)
+      if (evicted === undefined) {
+        this.nextOutboundAlias++
+      } else {
+        this.topicToOutboundAlias.delete(evicted)
+      }
+      this.outbound.set(result.alias, topic)
+    }
+    // Re-inserting keeps the map in least recently used order.
+    this.topicToOutboundAlias.delete(topic)
+    this.topicToOutboundAlias.set(topic, result.alias)
     return result
+  }
+
+  /**
+   * Undo an assignment whose PUBLISH was never sent, so the next publish to the
+   * topic sends it in full. Does nothing once the topic maps to another alias.
+   *
+   * @param topic - The topic `getOrAssignOutbound` assigned
+   * @param alias - The alias it assigned
+   */
+  releaseOutbound(topic: string, alias: number): void {
+    if (this.topicToOutboundAlias.get(topic) !== alias) {
+      return
+    }
+    this.topicToOutboundAlias.delete(topic)
+    this.outbound.delete(alias)
+    if (alias === this.nextOutboundAlias - 1) {
+      this.nextOutboundAlias = alias
+    }
   }
 
   /**
@@ -237,7 +265,7 @@ export class TopicAliasManager {
    *
    * @param topic - Topic to look up
    * @returns Object with alias and whether topic should be sent, or undefined
-   *   when aliases are disabled or all slots are used
+   *   when aliases are disabled
    */
   peekOutbound(topic: string): OutboundAliasResult | undefined {
     const maximum = this.outbound.getMaximum()
@@ -250,13 +278,14 @@ export class TopicAliasManager {
       return { alias: existing, sendTopic: false }
     }
 
-    if (this.nextOutboundAlias > maximum) {
-      // All slots used, could implement LRU eviction here
-      return undefined
+    if (this.nextOutboundAlias <= maximum) {
+      // First use: must send topic with alias
+      return { alias: this.nextOutboundAlias, sendTopic: true }
     }
 
-    // First use: must send topic with alias
-    return { alias: this.nextOutboundAlias, sendTopic: true }
+    // Every alias is in use: reassign the least recently used one, with its new topic.
+    const leastRecent = this.topicToOutboundAlias.values().next()
+    return leastRecent.done === true ? undefined : { alias: leastRecent.value, sendTopic: true }
   }
 
   /**

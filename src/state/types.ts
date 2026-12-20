@@ -4,6 +4,7 @@
  * @packageDocumentation
  */
 
+import { DEFAULT_MAXIMUM_PACKET_SIZE, DEFAULT_RECEIVE_MAXIMUM } from "../constants.js"
 import type {
   ConnackPacket,
   ConnectPacket,
@@ -184,6 +185,13 @@ export type HookContext = {
  * wire can't see any connection but its own.
  * Throw an error to reject the connection. A CONNACK the specification forbids,
  * such as one with a reason code CONNACK doesn't define, rejects it the same way.
+ * A thrown `ProtocolError` refuses with its reason code when CONNACK can carry
+ * it; any other throw, or a code CONNACK can't carry, refuses with 0x80.
+ *
+ * On MQTT 3.1.1 a refusal's 5.0 reason code becomes a return code by
+ * `defaultConnackReturnCode311`: 0x84 is 1, 0x85 is 2, 0x86 is 4, 0x87, 0x8A
+ * and 0x8C are 5, and every other code, 0x80 included, is 3 (server
+ * unavailable). Set `connackReturnCode311` to choose another.
  */
 export type OnConnectHook = (
   packet: ConnectPacket,
@@ -332,8 +340,9 @@ export type MqttWireOptions = {
    * The largest packet, in bytes, the server accepts. A larger one ends the
    * session with 0x95 (Packet too large). An accepting 5.0 CONNACK advertises
    * it; `onConnect` may advertise a smaller Maximum Packet Size, which the wire
-   * sends but doesn't enforce. A positive integer or `Infinity`; the
-   * constructor throws a `RangeError` otherwise. Default: the protocol's limit.
+   * sends but doesn't enforce. An integer from 2 to `MAX_PACKET_SIZE`, or
+   * `Infinity` to cap packets at the protocol's limit only; the constructor
+   * throws a `RangeError` otherwise. Default: `MAX_PACKET_SIZE`.
    */
   readonly maximumPacketSize?: number
   /**
@@ -357,11 +366,36 @@ export type MqttWireOptions = {
    * advertises none. A non-negative integer; 0 turns aliases off.
    */
   readonly topicAliasMaximum?: number
+  /**
+   * Make a client ID for a 5.0 client that connected with an empty one, when
+   * `onConnect` accepts it without an `assignedClientIdentifier`. Left unset,
+   * such a CONNACK refuses the client with a `TypeError`, since the client must
+   * be told its ID [MQTT-3.2.2-16].
+   */
+  readonly assignClientId?: () => string
+  /**
+   * Choose the 3.1.1 return code, from 1 to 5, for a refusal: called with the
+   * refusing CONNACK's 5.0 reason code, which is 0x80 when `onConnect` threw
+   * anything but a `ProtocolError`. It may be called more than once for one
+   * refusal, so keep it free of side effects. Left unset, or when it throws or
+   * gives any other value, the wire uses `defaultConnackReturnCode311`, which
+   * sends 3 (server unavailable) for every code with no 3.1.1 equivalent. The
+   * codes the specification fixes, 1 for 0x84 and 2 for 0x85, are never
+   * changed. MQTT 5.0 sessions are unaffected.
+   */
+  readonly connackReturnCode311?: (reasonCode: number) => number
+  /**
+   * The most topic aliases the server assigns to its own PUBLISHes, below the
+   * Topic Alias Maximum in the client's CONNECT. When every one is in use, the
+   * least recently used is reassigned and sent with its new topic. A
+   * non-negative integer; 0 turns outbound aliases off. Default 16.
+   */
+  readonly outboundTopicAliasMaximum?: number
   /** Keepalive timeout multiplier (default 1.5 per spec) */
   readonly keepAliveMultiplier?: number
-  /** Retry interval for unacknowledged QoS messages (ms) */
+  /** Reserved: the wire doesn't retransmit, so this has no effect. */
   readonly retryInterval?: number
-  /** Maximum retry count before giving up */
+  /** Reserved: the wire doesn't retransmit, so this has no effect. */
   readonly maxRetries?: number
   /**
    * Send a QoS 1 PUBACK (or QoS 2 PUBREC) only after `onPublish` resolves,
@@ -479,6 +513,16 @@ export type MqttWireOptions = {
    */
   readonly pingLimitAction?: PingLimitAction
   /**
+   * Who keeps sessions. `"none"`: the wire keeps no session state beyond the
+   * connection, so an accepting 5.0 CONNACK answering a non-zero Session Expiry
+   * Interval sets it to 0, telling the client its session ends with the
+   * connection. `"consumer"`: the caller keeps sessions, and the CONNACK keeps
+   * whatever Session Expiry Interval `onConnect` returned. Either way Session
+   * Present is 0 on a Clean Start and on a refusal. The constructor throws a
+   * `RangeError` for any other value. Default `"none"`.
+   */
+  readonly sessionExpiry?: SessionExpiryKeeper
+  /**
    * Collect the packets the wire sends while one `receive()` call is handling
    * its chunk, and hand them to `onSend` together, in order, once the chunk is
    * handled, instead of one `onSend` call per packet. A CONNACK still goes out
@@ -495,19 +539,29 @@ export type MqttWireOptions = {
 export type PingLimitAction = "drop" | "disconnect"
 
 /**
- * Default options. `serverKeepAlive` and `topicAliasMaximum` have none: leaving
- * one unset has a meaning of its own.
+ * Who keeps sessions across connections: nobody (`"none"`) or the caller
+ * (`"consumer"`). See `MqttWireOptions.sessionExpiry`.
+ */
+export type SessionExpiryKeeper = "none" | "consumer"
+
+/**
+ * Default options. `serverKeepAlive`, `topicAliasMaximum` and `assignClientId`
+ * have none: leaving one unset has a meaning of its own.
  */
 export const DEFAULT_WIRE_OPTIONS: Required<
-  Omit<MqttWireOptions, "serverKeepAlive" | "topicAliasMaximum">
+  Omit<
+    MqttWireOptions,
+    "serverKeepAlive" | "topicAliasMaximum" | "assignClientId" | "connackReturnCode311"
+  >
 > = {
-  maximumPacketSize: 268435455, // MAX_VARIABLE_BYTE_INTEGER
+  maximumPacketSize: DEFAULT_MAXIMUM_PACKET_SIZE,
   maximumQueuedBytes: 16 * 1024 * 1024,
+  outboundTopicAliasMaximum: 16,
   keepAliveMultiplier: 1.5,
   retryInterval: 5000,
   maxRetries: 3,
   pubackAfterDelivery: false,
-  receiveMaximum: 65535,
+  receiveMaximum: DEFAULT_RECEIVE_MAXIMUM,
   maximumQoS: 2,
   retainAvailable: true,
   closeTimeoutMs: 5000,
@@ -517,5 +571,6 @@ export const DEFAULT_WIRE_OPTIONS: Required<
   maximumSubscriptionsPerPacket: Number.POSITIVE_INFINITY,
   maximumPingsPerKeepAlive: 4,
   pingLimitAction: "drop",
+  sessionExpiry: "none",
   batchReplies: false
 }

@@ -138,6 +138,31 @@ describe("TopicAliasManager", () => {
     })
   })
 
+  describe("releaseOutbound", () => {
+    it("frees the last alias assigned, so the topic gets it again with its name", () => {
+      const manager = new TopicAliasManager(10, 0)
+      manager.getOrAssignOutbound("a")
+      manager.releaseOutbound("a", 1)
+      expect(manager.getOrAssignOutbound("a")).toEqual({ alias: 1, sendTopic: true })
+    })
+
+    it("unmaps an earlier alias without reusing its slot", () => {
+      const manager = new TopicAliasManager(10, 0)
+      manager.getOrAssignOutbound("a")
+      manager.getOrAssignOutbound("b")
+      manager.releaseOutbound("a", 1)
+      expect(manager.getOrAssignOutbound("a")).toEqual({ alias: 3, sendTopic: true })
+      expect(manager.getOrAssignOutbound("b")).toEqual({ alias: 2, sendTopic: false })
+    })
+
+    it("leaves a topic that maps to another alias alone", () => {
+      const manager = new TopicAliasManager(10, 0)
+      manager.getOrAssignOutbound("a")
+      manager.releaseOutbound("a", 2)
+      expect(manager.getOrAssignOutbound("a")).toEqual({ alias: 1, sendTopic: false })
+    })
+  })
+
   describe("getOrAssignOutbound", () => {
     it("returns undefined when aliases disabled", () => {
       const manager = new TopicAliasManager(0, 0)
@@ -164,11 +189,16 @@ describe("TopicAliasManager", () => {
       expect(manager.getOrAssignOutbound("topic3")).toEqual({ alias: 3, sendTopic: true })
     })
 
-    it("returns undefined when all slots used", () => {
+    it("reassigns the least recently used alias, with its new topic, once all are taken", () => {
       const manager = new TopicAliasManager(2, 0)
       manager.getOrAssignOutbound("topic1")
       manager.getOrAssignOutbound("topic2")
-      expect(manager.getOrAssignOutbound("topic3")).toBeUndefined()
+      manager.getOrAssignOutbound("topic1") // topic2 is now the least recently used
+      expect(manager.getOrAssignOutbound("topic3")).toEqual({ alias: 2, sendTopic: true })
+      expect(manager.outbound.get(2)).toBe("topic3")
+      // topic2 lost its alias, so it takes the next least recently used, topic1's.
+      expect(manager.getOrAssignOutbound("topic2")).toEqual({ alias: 1, sendTopic: true })
+      expect(manager.getOrAssignOutbound("topic3")).toEqual({ alias: 2, sendTopic: false })
     })
   })
 
