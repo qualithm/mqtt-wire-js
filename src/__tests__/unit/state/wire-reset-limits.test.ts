@@ -60,11 +60,16 @@ describe("MqttWire reset()", () => {
       const used = new MqttWire(hooks, options)
       await used.receive(connect(version))
       expect(used.isConnected).toBe(true)
+      // PINGREQ, so the ping rate window has state to clear.
+      await used.receive(new Uint8Array([0xc0, 0x00]))
 
       used.reset()
       await Promise.resolve()
 
       expect(fields(used)).toEqual(fields(new MqttWire(hooks, options)))
+      // toEqual can't see an AbortController's state.
+      const { hookAbort } = used as unknown as { hookAbort: AbortController }
+      expect(hookAbort.signal.aborted).toBe(false)
     }
   )
 

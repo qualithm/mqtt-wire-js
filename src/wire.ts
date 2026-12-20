@@ -134,8 +134,7 @@ function connackReasonCode(code: ReasonCode): ConnackReasonCode {
   return isReasonCodeIn(CONNACK_REASON_CODES, code) ? code : 0x80
 }
 
-/** Throw a `RangeError` unless `value` is an integer of at least `min`, or `Infinity`. */
-/** Check `maximumPacketSize`: an integer from 2 to `MAX_PACKET_SIZE`, or `Infinity` for that. */
+/** Check `maximumPacketSize`: an integer from 2 to `MAX_PACKET_SIZE`, or `Infinity`. */
 function checkPacketSizeLimit(value: number): void {
   if (
     value !== Number.POSITIVE_INFINITY &&
@@ -147,6 +146,7 @@ function checkPacketSizeLimit(value: number): void {
   }
 }
 
+/** Throw a `RangeError` unless `value` is an integer of at least `min`, or `Infinity`. */
 function checkLimit(name: string, value: number, min: number): void {
   if (value !== Number.POSITIVE_INFINITY && (!Number.isInteger(value) || value < min)) {
     throw new RangeError(

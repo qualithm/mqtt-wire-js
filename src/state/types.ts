@@ -334,8 +334,8 @@ export type MqttWireOptions = {
    * session with 0x95 (Packet too large). An accepting 5.0 CONNACK advertises
    * it; `onConnect` may advertise a smaller Maximum Packet Size, which the wire
    * sends but doesn't enforce. An integer from 2 to `MAX_PACKET_SIZE`, or
-   * `Infinity` for that limit; the constructor throws a `RangeError` otherwise.
-   * Default: `MAX_PACKET_SIZE`, the protocol's limit.
+   * `Infinity` to cap packets at the protocol's limit only; the constructor
+   * throws a `RangeError` otherwise. Default: `MAX_PACKET_SIZE`.
    */
   readonly maximumPacketSize?: number
   /**
