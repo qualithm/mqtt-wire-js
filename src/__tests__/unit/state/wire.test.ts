@@ -1128,16 +1128,44 @@ describe("MqttWire (Server-Side)", () => {
   })
 
   describe("AUTH packet", () => {
-    it("handles AUTH packet without error", async () => {
-      const { wire } = createWire()
+    it.each([
+      ["no authentication method", {}, 0x82, "AUTH without an authentication method"],
+      [
+        "an authentication method",
+        { properties: { authenticationMethod: "SCRAM-SHA-256" } },
+        0x87,
+        "authentication method SCRAM-SHA-256 is unsupported"
+      ]
+    ] as const)(
+      "ends the session after a CONNECT with %s, with DISCONNECT 0x%s",
+      async (_name, connect, reasonCode, message) => {
+        const onError = vi.fn()
+        const { wire, sentPackets } = createWire({ onError })
+        await connectClient(wire, connect)
+        const before = sentPackets.length
+
+        await wire.receive(new Uint8Array([0xf0, 0x02, 0x19, 0x00])) // AUTH, re-authenticate
+
+        expect(sentPackets.slice(before).map(decodeSent)).toEqual([
+          expect.objectContaining({ type: PacketType.DISCONNECT, reasonCode })
+        ])
+        expect(onError).toHaveBeenCalledWith(
+          expect.objectContaining({ reasonCode, message: expect.stringContaining(message) })
+        )
+        expect(wire.isConnected).toBe(false)
+      }
+    )
+
+    it("forgets the authentication method when the wire is reset", async () => {
+      const onError = vi.fn()
+      const { wire } = createWire({ onError })
+      await connectClient(wire, { properties: { authenticationMethod: "SCRAM-SHA-256" } })
+      wire.reset()
       await connectClient(wire)
 
-      // AUTH packet - not implemented so should be silently handled
-      const auth = new Uint8Array([0xf0, 0x02, 0x00, 0x00]) // AUTH with success
-      await wire.receive(auth)
+      await wire.receive(new Uint8Array([0xf0, 0x02, 0x19, 0x00]))
 
-      // Should not disconnect or error
-      expect(wire.isConnected).toBe(true)
+      expect(onError).toHaveBeenCalledWith(expect.objectContaining({ reasonCode: 0x82 }))
     })
   })
 })
