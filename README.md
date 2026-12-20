@@ -11,12 +11,22 @@ and manages per-connection protocol state.
 ## Features
 
 - **MqttWire** — Connection state machine with lifecycle hooks for CONNECT, PUBLISH, SUBSCRIBE, etc.
-- **Protocol Support** — MQTT 3.1.1 and 5.0 with full packet type coverage
+- **Protocol Support** — every MQTT 3.1.1 and 5.0 packet type except enhanced authentication: an
+  inbound AUTH ends the session
 - **Codec Utilities** — BinaryReader, BinaryWriter, StreamFramer for low-level protocol handling
-- **QoS Tracking** — QoSFlowTracker and PacketIdAllocator for reliable message delivery
+- **QoS Tracking** — QoSFlowTracker and PacketIdAllocator track each QoS 1 and 2 flow and its packet
+  ID
 - **Topic Aliases** — MQTT 5.0 topic aliases in both directions, within the limits each side
   advertises
 - **Multi-runtime** — Works with Bun, Node.js 20+, and Deno
+
+Your code owns what the wire leaves to the server around it:
+
+- **Retransmission** — the wire tracks unacknowledged QoS 1 and 2 messages but never resends them.
+- **The Will** — the wire checks a CONNECT's Will against your capabilities; publishing it when the
+  session ends without DISCONNECT is yours.
+- **Session state** — the wire keeps nothing across connections, and `reset()` clears it; keeping a
+  reconnecting client's subscriptions and in-flight messages is yours.
 
 ## Installation
 
@@ -112,7 +122,7 @@ if (decoded.ok) {
 const writer = new BinaryWriter()
 writer
   .writeUint8(0x10) // CONNECT packet type
-  .writeVariableByteInteger(12) // Remaining length
+  .writeVariableByteInteger(7) // Remaining length: the 7 bytes below (a partial header)
   .writeMqttString("MQTT") // Protocol name
   .writeUint8(5) // Protocol version
 

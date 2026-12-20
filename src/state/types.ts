@@ -359,9 +359,9 @@ export type MqttWireOptions = {
   readonly topicAliasMaximum?: number
   /** Keepalive timeout multiplier (default 1.5 per spec) */
   readonly keepAliveMultiplier?: number
-  /** Retry interval for unacknowledged QoS messages (ms) */
+  /** Reserved: the wire doesn't retransmit, so this has no effect. */
   readonly retryInterval?: number
-  /** Maximum retry count before giving up */
+  /** Reserved: the wire doesn't retransmit, so this has no effect. */
   readonly maxRetries?: number
   /**
    * Send a QoS 1 PUBACK (or QoS 2 PUBREC) only after `onPublish` resolves,
