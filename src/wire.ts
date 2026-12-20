@@ -491,6 +491,8 @@ export class MqttWire {
   /** Aborts the hooks in flight when the session ends; replaced by `reset()`. */
   private hookAbort = new AbortController()
   private clientKeepAlive = 0
+  /** The Authentication Method the client's CONNECT named, if any. */
+  private clientAuthenticationMethod: string | undefined
   /** When the current PINGREQ count window started (ms since epoch). */
   private pingWindowStart = 0
   /** PINGREQs answered in the current window. */
@@ -1060,7 +1062,17 @@ export class MqttWire {
         break
 
       case PacketType.AUTH:
-        // Extended authentication - not yet implemented
+        // Enhanced authentication is unsupported, so no AUTH exchange is ever under way. DISCONNECT
+        // can't carry 0x8C Bad authentication method, so a client that named one is refused with
+        // 0x87 Not authorized.
+        await this.handleProtocolError(
+          this.clientAuthenticationMethod === undefined
+            ? new ProtocolError("protocol error: AUTH without an authentication method", 0x82)
+            : new ProtocolError(
+                `not authorized: authentication method ${this.clientAuthenticationMethod} is unsupported`,
+                0x87
+              )
+        )
         break
 
       case PacketType.CONNACK:
@@ -1105,6 +1117,8 @@ export class MqttWire {
         this.clientTopicAliasMaximum = packet.properties.topicAliasMaximum
       }
     }
+
+    this.clientAuthenticationMethod = packet.properties?.authenticationMethod
 
     // Store keepalive
     this.clientKeepAlive = packet.keepAlive
@@ -2159,6 +2173,7 @@ export class MqttWire {
     this.qosFlows.setReceiveMaximum(DEFAULT_CLIENT_RECEIVE_MAXIMUM)
     this.clientTopicAliasMaximum = 0
     this.clientKeepAlive = 0
+    this.clientAuthenticationMethod = undefined
     this.capabilities = this.optionCapabilities()
     this.pingWindowStart = 0
     this.pingsInWindow = 0
