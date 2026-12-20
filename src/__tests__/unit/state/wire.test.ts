@@ -6174,3 +6174,58 @@ describe("MqttWire empty client IDs", () => {
     expect(onDisconnect).toHaveBeenCalledWith(undefined, expect.any(TypeError))
   })
 })
+
+describe("MqttWire outbound topic aliases", () => {
+  async function publishedAliases(
+    options: MqttWireOptions,
+    topics: string[]
+  ): Promise<{ topic: string; alias: number | undefined }[]> {
+    const { wire, sentPackets } = createWire({}, options)
+    await connectClient(wire, { properties: { topicAliasMaximum: 65535 } })
+    const before = sentPackets.length
+    for (const topic of topics) {
+      await wire.publish(topic, new Uint8Array([1]))
+    }
+    return sentPackets.slice(before).map((bytes) => {
+      const decoded = decodePacket(bytes, "5.0")
+      if (!decoded.ok || decoded.value.packet.type !== PacketType.PUBLISH) {
+        throw new Error("sent something other than a PUBLISH")
+      }
+      return {
+        topic: decoded.value.packet.topic,
+        alias: decoded.value.packet.properties?.topicAlias
+      }
+    })
+  }
+
+  it("keeps at most 16 aliases by default, however many the client allows", async () => {
+    const topics = Array.from({ length: 1000 }, (_, i) => `cmd/${String(i)}`)
+    const sent = await publishedAliases({}, topics)
+    expect(sent.every(({ topic, alias }) => topic !== "" && alias !== undefined)).toBe(true)
+    expect(Math.max(...sent.map(({ alias }) => alias ?? 0))).toBe(16)
+  })
+
+  it("sends an aliased topic by alias alone until its alias is reassigned", async () => {
+    const sent = await publishedAliases({ outboundTopicAliasMaximum: 2 }, ["a", "b", "a", "c", "b"])
+    expect(sent).toEqual([
+      { topic: "a", alias: 1 },
+      { topic: "b", alias: 2 },
+      { topic: "", alias: 1 },
+      { topic: "c", alias: 2 }, // b was least recently used
+      { topic: "b", alias: 1 } // a was then least recently used
+    ])
+  })
+
+  it("sends no topic alias when outboundTopicAliasMaximum is 0", async () => {
+    const sent = await publishedAliases({ outboundTopicAliasMaximum: 0 }, ["a", "a"])
+    expect(sent).toEqual([
+      { topic: "a", alias: undefined },
+      { topic: "a", alias: undefined }
+    ])
+  })
+
+  it("refuses a negative or fractional outboundTopicAliasMaximum", () => {
+    expect(() => createWire({}, { outboundTopicAliasMaximum: -1 })).toThrow(RangeError)
+    expect(() => createWire({}, { outboundTopicAliasMaximum: 1.5 })).toThrow(RangeError)
+  })
+})
