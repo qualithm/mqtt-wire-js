@@ -28,16 +28,19 @@ mosquitto_sub -h localhost -p 1883 -t test/#
 
 ## Running Examples
 
+Bun runs every example from the source. Node.js and Deno run them against the build, so run
+`bun run build` once first.
+
 ### TCP Servers
 
 ```bash
 # Bun TCP server (port 1883)
 bun run examples/bun-tcp.ts
 
-# Node.js TCP server (port 1883)
-npx tsx examples/node-tcp.ts
+# Node.js TCP server (port 1883), after bun run build
+node examples/node-tcp.ts
 
-# Deno TCP server (port 1883)
+# Deno TCP server (port 1883), after bun run build
 deno run --allow-net --allow-env examples/deno-tcp.ts
 ```
 

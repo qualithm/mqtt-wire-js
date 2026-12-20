@@ -607,9 +607,14 @@ See the [`examples/`](examples/README.md) directory for runnable examples:
 | [`batch-processing.ts`](examples/batch-processing.ts) | Stream framing of chunked MQTT data |
 | [`error-handling.ts`](examples/error-handling.ts)     | Result type patterns                |
 
+Bun runs any example from the source:
+
 ```bash
-bun run examples/node-tcp.ts
+bun run examples/bun-tcp.ts
 ```
+
+Node.js and Deno run them against the build; the [examples README](examples/README.md) has each
+command.
 
 ## Development
 
