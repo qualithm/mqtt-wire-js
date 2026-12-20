@@ -218,7 +218,7 @@ client ID, and call `takeover()` on the old one before you accept the new one.
 ```ts
 import * as net from "node:net"
 
-import { MqttWire } from "@qualithm/mqtt-wire"
+import { MqttWire, PacketType } from "@qualithm/mqtt-wire"
 
 const sessions = new Map<string, MqttWire>()
 
@@ -518,6 +518,7 @@ import {
   decodeVariableByteInteger,
   MqttWire,
   MqttWireError,
+  PacketType,
   ProtocolError,
   type DecodeResult,
   type VarintDecodeValue

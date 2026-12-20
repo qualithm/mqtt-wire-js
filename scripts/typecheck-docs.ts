@@ -2,11 +2,11 @@
 /**
  * Type-checks the documentation's code examples.
  *
- * Extracts every ```ts block from the TSDoc comments under `src/` and from
+ * Extracts every ```ts or ```typescript block from the TSDoc comments under `src/` and from
  * `README.md`, writes each to its own module, and runs `tsc` over them against
- * the package's own entry points. A block may leave out imports from
- * `@qualithm/mqtt-wire` and its subpaths: any name an entry point exports and
- * the block doesn't declare is imported for it. Errors are reported at the
+ * the package's own entry points. A block with no imports of its own, such as
+ * one continuing an earlier example, gets an import for each name an entry
+ * point exports and the block doesn't declare. Errors are reported at the
  * line in the original file.
  *
  * The examples are type-checked, not run.
@@ -21,7 +21,8 @@ import { join, relative } from "node:path"
 import ts from "typescript"
 
 const ROOT = join(import.meta.dir, "..")
-const OUT = join(ROOT, "node_modules", ".tmp", "doc-examples")
+/** A folder per run, so two runs at once don't overwrite each other. */
+const OUT = join(ROOT, "node_modules", ".tmp", `doc-examples-${String(process.pid)}`)
 
 /** The package's entry points, by import specifier. */
 const ENTRIES: Record<string, string> = {
@@ -75,7 +76,7 @@ type Block = {
 /** A name an entry point exports. */
 type Export = { specifier: string; typeOnly: boolean }
 
-/** Every ```ts block in a file; TSDoc blocks lose their leading ` * `. */
+/** Every ```ts or ```typescript block in a file; TSDoc blocks lose their leading ` * `. */
 function extractBlocks(file: string, text: string): Block[] {
   const lines = text.split("\n")
   const inComment = file.endsWith(".ts")
@@ -85,7 +86,7 @@ function extractBlocks(file: string, text: string): Block[] {
   for (const [index, raw] of lines.entries()) {
     const line = inComment ? raw.replace(/^\s*\*( |$)/, "") : raw
     if (start < 0) {
-      if (/^\s*```ts\s*$/.test(line)) {
+      if (/^\s*```(?:ts|typescript)\s*$/.test(line)) {
         start = index + 2
         body = []
       }
@@ -185,6 +186,11 @@ function missingImports(code: string, exports: Map<string, Export>): string[] {
   }
   visit(source)
 
+  // A block with imports of its own must list everything it uses, as a reader would copy it.
+  if (source.statements.some((statement) => ts.isImportDeclaration(statement))) {
+    return []
+  }
+
   const bySpecifier = new Map<string, string[]>()
   for (const name of [...used].sort()) {
     const found = exports.get(name)
@@ -279,5 +285,8 @@ async function main(): Promise<number> {
 }
 
 if (import.meta.main) {
-  process.exit(await main())
+  const status = await main().finally(async () => {
+    await rm(OUT, { recursive: true, force: true })
+  })
+  process.exit(status)
 }

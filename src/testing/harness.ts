@@ -6,6 +6,7 @@
  *
  * @example
  * ```ts
+ * import { PacketType } from "@qualithm/mqtt-wire"
  * import { TestHarness, connect, publish, subscribe } from "@qualithm/mqtt-wire/testing"
  *
  * const harness = new TestHarness()
