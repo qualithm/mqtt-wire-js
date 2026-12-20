@@ -6,6 +6,7 @@
  * @packageDocumentation
  */
 
+import { readFixedHeader } from "../codec/framing.js"
 import { BinaryReader } from "../codec/reader.js"
 import { PacketType } from "../constants.js"
 import {
@@ -17,9 +18,7 @@ import {
   type DisconnectReasonCode,
   isReasonCodeIn,
   PUBACK_REASON_CODES,
-  type PubackReasonCode,
   PUBREL_REASON_CODES,
-  type PubrelReasonCode,
   SUBACK_REASON_CODES,
   SUBACK_RETURN_CODES_311,
   type SubackReasonCode,
@@ -77,41 +76,8 @@ import type {
 } from "./types.js"
 
 // -----------------------------------------------------------------------------
-// Fixed Header Parsing
+// Field Readers
 // -----------------------------------------------------------------------------
-
-/**
- * Parsed fixed header.
- */
-type FixedHeader = {
-  packetType: number
-  flags: number
-  remainingLength: number
-}
-
-/**
- * Parse the fixed header from a reader.
- */
-function parseFixedHeader(reader: BinaryReader): DecodeResult<FixedHeader> {
-  const byte1 = reader.readUint8()
-  if (!byte1.ok) {
-    return byte1
-  }
-
-  const packetType = (byte1.value >> 4) & 0x0f
-  const flags = byte1.value & 0x0f
-
-  const remainingLength = reader.readVariableByteInteger()
-  if (!remainingLength.ok) {
-    return remainingLength
-  }
-
-  return ok({
-    packetType,
-    flags,
-    remainingLength: remainingLength.value
-  })
-}
 
 /** Read a packet identifier, which is never 0 (5.0 [MQTT-2.2.1-3], 3.1.1 [MQTT-2.3.1-1]). */
 function readPacketId(reader: BinaryReader): DecodeResult<number> {
@@ -212,11 +178,7 @@ function decodeWillMessage(
  *
  * @see MQTT 5.0 §3.1
  */
-function decodeConnect(
-  reader: BinaryReader,
-  _remainingLength: number,
-  options: DecodeOptions
-): DecodeResult<ConnectPacket> {
+function decodeConnect(reader: BinaryReader, options: DecodeOptions): DecodeResult<ConnectPacket> {
   // Protocol name
   const protocolName = reader.readMqttString()
   if (!protocolName.ok) {
@@ -466,7 +428,6 @@ function readConnackReturnCode(reader: BinaryReader): DecodeResult<ConnackReason
  */
 function decodeConnack(
   reader: BinaryReader,
-  _remainingLength: number,
   version: ProtocolVersion,
   options: DecodeOptions
 ): DecodeResult<ConnackPacket> {
@@ -607,38 +568,51 @@ function decodePublish(
 // PUBACK/PUBREC/PUBREL/PUBCOMP Decoding (§3.4-§3.7)
 // -----------------------------------------------------------------------------
 
+/** The reason codes and spec section each acknowledgement allows. */
+const ACK_RULES = {
+  [PacketType.PUBACK]: { codes: PUBACK_REASON_CODES, specRef: "§3.4.2.1" },
+  [PacketType.PUBREC]: { codes: PUBACK_REASON_CODES, specRef: "§3.5.2.1" },
+  [PacketType.PUBREL]: { codes: PUBREL_REASON_CODES, specRef: "§3.6.2.1" },
+  [PacketType.PUBCOMP]: { codes: PUBREL_REASON_CODES, specRef: "§3.7.2.1" }
+} as const
+
+type AckPacket = PubackPacket | PubrecPacket | PubrelPacket | PubcompPacket
+
 /**
- * Decode a PUBACK packet (QoS 1 publish acknowledgement).
+ * Decode a PUBACK, PUBREC, PUBREL or PUBCOMP. They share one layout: a packet
+ * ID, then on 5.0 an optional reason code from the type's table and optional
+ * properties. A remaining length of 2 means success with no properties.
  *
- * In 5.0, reason code and properties are optional; if remaining length is 2,
- * only packet ID is present and reason code defaults to 0x00 (success).
- *
- * @see MQTT 5.0 §3.4
+ * @see MQTT 5.0 §3.4-§3.7
  */
-function decodePuback(
-  reader: BinaryReader,
-  remainingLength: number,
-  version: ProtocolVersion,
-  options: DecodeOptions
-): DecodeResult<PubackPacket> {
+function decodeAck<T extends AckPacket>(
+  type: T["type"],
+  ctx: {
+    reader: BinaryReader
+    remainingLength: number
+    version: ProtocolVersion
+    options: DecodeOptions
+  }
+): DecodeResult<T> {
+  const { reader, remainingLength, version, options } = ctx
   const packetIdResult = readPacketId(reader)
   if (!packetIdResult.ok) {
     return packetIdResult
   }
 
-  let reasonCode: PubackReasonCode | undefined
-  let properties: PubackPacket["properties"]
+  let reasonCode: T["reasonCode"] = undefined
+  let properties: T["properties"] = undefined
 
-  // 5.0: reason code and properties are optional
   if (version === "5.0" && remainingLength > 2) {
-    const reasonCodeResult = readReasonCode(reader, PUBACK_REASON_CODES, "§3.4.2.1")
+    const rule = ACK_RULES[type]
+    const reasonCodeResult = readReasonCode<ReasonCode>(reader, rule.codes, rule.specRef)
     if (!reasonCodeResult.ok) {
       return reasonCodeResult
     }
-    reasonCode = reasonCodeResult.value
+    reasonCode = reasonCodeResult.value as T["reasonCode"]
 
     if (remainingLength > 3) {
-      const propsResult = decodeProperties(reader, PacketType.PUBACK, options)
+      const propsResult = decodeProperties(reader, type, options)
       if (!propsResult.ok) {
         return propsResult
       }
@@ -648,147 +622,7 @@ function decodePuback(
     }
   }
 
-  return ok({
-    type: PacketType.PUBACK,
-    packetId: packetIdResult.value,
-    reasonCode,
-    properties
-  })
-}
-
-/**
- * Decode a PUBREC packet (QoS 2 publish received).
- *
- * @see MQTT 5.0 §3.5
- */
-function decodePubrec(
-  reader: BinaryReader,
-  remainingLength: number,
-  version: ProtocolVersion,
-  options: DecodeOptions
-): DecodeResult<PubrecPacket> {
-  const packetIdResult = readPacketId(reader)
-  if (!packetIdResult.ok) {
-    return packetIdResult
-  }
-
-  let reasonCode: PubackReasonCode | undefined
-  let properties: PubrecPacket["properties"]
-
-  if (version === "5.0" && remainingLength > 2) {
-    const reasonCodeResult = readReasonCode(reader, PUBACK_REASON_CODES, "§3.5.2.1")
-    if (!reasonCodeResult.ok) {
-      return reasonCodeResult
-    }
-    reasonCode = reasonCodeResult.value
-
-    if (remainingLength > 3) {
-      const propsResult = decodeProperties(reader, PacketType.PUBREC, options)
-      if (!propsResult.ok) {
-        return propsResult
-      }
-      if (propsResult.value.size > 0) {
-        properties = parsePubAckProperties(propsResult.value)
-      }
-    }
-  }
-
-  return ok({
-    type: PacketType.PUBREC,
-    packetId: packetIdResult.value,
-    reasonCode,
-    properties
-  })
-}
-
-/**
- * Decode a PUBREL packet (QoS 2 publish release).
- *
- * @see MQTT 5.0 §3.6
- */
-function decodePubrel(
-  reader: BinaryReader,
-  remainingLength: number,
-  version: ProtocolVersion,
-  options: DecodeOptions
-): DecodeResult<PubrelPacket> {
-  const packetIdResult = readPacketId(reader)
-  if (!packetIdResult.ok) {
-    return packetIdResult
-  }
-
-  let reasonCode: PubrelReasonCode | undefined
-  let properties: PubrelPacket["properties"]
-
-  if (version === "5.0" && remainingLength > 2) {
-    const reasonCodeResult = readReasonCode(reader, PUBREL_REASON_CODES, "§3.6.2.1")
-    if (!reasonCodeResult.ok) {
-      return reasonCodeResult
-    }
-    reasonCode = reasonCodeResult.value
-
-    if (remainingLength > 3) {
-      const propsResult = decodeProperties(reader, PacketType.PUBREL, options)
-      if (!propsResult.ok) {
-        return propsResult
-      }
-      if (propsResult.value.size > 0) {
-        properties = parsePubAckProperties(propsResult.value)
-      }
-    }
-  }
-
-  return ok({
-    type: PacketType.PUBREL,
-    packetId: packetIdResult.value,
-    reasonCode,
-    properties
-  })
-}
-
-/**
- * Decode a PUBCOMP packet (QoS 2 publish complete).
- *
- * @see MQTT 5.0 §3.7
- */
-function decodePubcomp(
-  reader: BinaryReader,
-  remainingLength: number,
-  version: ProtocolVersion,
-  options: DecodeOptions
-): DecodeResult<PubcompPacket> {
-  const packetIdResult = readPacketId(reader)
-  if (!packetIdResult.ok) {
-    return packetIdResult
-  }
-
-  let reasonCode: PubrelReasonCode | undefined
-  let properties: PubcompPacket["properties"]
-
-  if (version === "5.0" && remainingLength > 2) {
-    const reasonCodeResult = readReasonCode(reader, PUBREL_REASON_CODES, "§3.7.2.1")
-    if (!reasonCodeResult.ok) {
-      return reasonCodeResult
-    }
-    reasonCode = reasonCodeResult.value
-
-    if (remainingLength > 3) {
-      const propsResult = decodeProperties(reader, PacketType.PUBCOMP, options)
-      if (!propsResult.ok) {
-        return propsResult
-      }
-      if (propsResult.value.size > 0) {
-        properties = parsePubAckProperties(propsResult.value)
-      }
-    }
-  }
-
-  return ok({
-    type: PacketType.PUBCOMP,
-    packetId: packetIdResult.value,
-    reasonCode,
-    properties
-  })
+  return ok({ type, packetId: packetIdResult.value, reasonCode, properties } as T)
 }
 
 // -----------------------------------------------------------------------------
@@ -1296,19 +1130,14 @@ type PacketDecoder = (ctx: DecoderContext) => DecodeResult<MqttPacket>
 
 /** Decoder lookup table. */
 const PACKET_DECODERS: Readonly<Partial<Record<number, PacketDecoder>>> = {
-  [PacketType.CONNECT]: (ctx) => decodeConnect(ctx.reader, ctx.remainingLength, ctx.options),
-  [PacketType.CONNACK]: (ctx) =>
-    decodeConnack(ctx.reader, ctx.remainingLength, ctx.version, ctx.options),
+  [PacketType.CONNECT]: (ctx) => decodeConnect(ctx.reader, ctx.options),
+  [PacketType.CONNACK]: (ctx) => decodeConnack(ctx.reader, ctx.version, ctx.options),
   [PacketType.PUBLISH]: (ctx) =>
     decodePublish(ctx.reader, ctx.flags, ctx.remainingLength, ctx.version, ctx.options),
-  [PacketType.PUBACK]: (ctx) =>
-    decodePuback(ctx.reader, ctx.remainingLength, ctx.version, ctx.options),
-  [PacketType.PUBREC]: (ctx) =>
-    decodePubrec(ctx.reader, ctx.remainingLength, ctx.version, ctx.options),
-  [PacketType.PUBREL]: (ctx) =>
-    decodePubrel(ctx.reader, ctx.remainingLength, ctx.version, ctx.options),
-  [PacketType.PUBCOMP]: (ctx) =>
-    decodePubcomp(ctx.reader, ctx.remainingLength, ctx.version, ctx.options),
+  [PacketType.PUBACK]: (ctx) => decodeAck<PubackPacket>(PacketType.PUBACK, ctx),
+  [PacketType.PUBREC]: (ctx) => decodeAck<PubrecPacket>(PacketType.PUBREC, ctx),
+  [PacketType.PUBREL]: (ctx) => decodeAck<PubrelPacket>(PacketType.PUBREL, ctx),
+  [PacketType.PUBCOMP]: (ctx) => decodeAck<PubcompPacket>(PacketType.PUBCOMP, ctx),
   [PacketType.SUBSCRIBE]: (ctx) =>
     decodeSubscribe(ctx.reader, ctx.remainingLength, ctx.version, ctx.options),
   [PacketType.SUBACK]: (ctx) =>
@@ -1359,10 +1188,7 @@ export function decodePacket(
   options: DecodeOptions = {}
 ): DecodeResult<DecodedPacket> {
   const reader = new BinaryReader(buffer, offset)
-  const startOffset = reader.offset
-
-  // Parse fixed header
-  const header = parseFixedHeader(reader)
+  const header = readFixedHeader(reader)
   if (!header.ok) {
     return header
   }
@@ -1431,7 +1257,7 @@ export function decodePacket(
     )
   }
 
-  const bytesRead = reader.offset - startOffset
+  const bytesRead = reader.offset - offset
   return ok({
     packet: result.value,
     bytesRead
