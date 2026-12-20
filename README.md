@@ -393,7 +393,10 @@ liveness; `"disconnect"` ends the session with DISCONNECT 0x97 (Quota exceeded) 
 Set `batchReplies` to hand everything the wire sends while handling one `receive()` chunk to
 `onSend` in a single call, in order, once the chunk is handled, instead of one call per packet. A
 CONNACK still goes out on its own, a DISCONNECT the server ends the session with carries the
-collected replies ahead of it, and sends outside `receive()` are unchanged. It is off by default.
+collected replies ahead of it, and sends outside `receive()` are unchanged. A `publish()` always
+goes to `onSend` on its own and resolves once that call does, or rejects if it fails, so one made
+while a chunk is being handled, such as from a pending hook, goes out ahead of the replies still
+being collected. It is off by default.
 
 ```ts
 const wire = new MqttWire(hooks, {
