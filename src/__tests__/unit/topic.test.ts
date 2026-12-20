@@ -537,4 +537,29 @@ describe("topic", () => {
       )
     })
   })
+
+  describe("shared subscription filters [§4.8.2]", () => {
+    it.each(["$share//x", "$share/g", "$share/g/", "$share/g+/x", "$share/g/a/#/b"])(
+      "refuses the malformed shared filter %j on MQTT 5.0",
+      (filter) => {
+        expect(validateTopicFilter(filter, "5.0").ok).toBe(false)
+        expect(isValidTopicFilter(filter, "5.0")).toBe(false)
+      }
+    )
+
+    it("accepts a well-formed shared filter on MQTT 5.0, and treats $share literally on 3.1.1", () => {
+      expect(validateTopicFilter("$share/g/sport/#", "5.0")).toEqual({
+        ok: true,
+        value: "$share/g/sport/#"
+      })
+      expect(isValidTopicFilter("$share/g", "3.1.1")).toBe(true)
+      expect(isValidTopicFilter("$share/g")).toBe(true)
+    })
+
+    it("matches a topic through the unwrapped shared filter", () => {
+      const shared = parseSharedSubscription("$share/g/sport/+/score")
+      expect(shared.ok && topicMatches("sport/tennis/score", shared.value.topicFilter)).toBe(true)
+      expect(topicMatches("sport/tennis/score", "$share/g/sport/+/score")).toBe(false)
+    })
+  })
 })
