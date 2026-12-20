@@ -4525,7 +4525,7 @@ describe("MqttWire client limits from CONNECT", () => {
     await connectClient(wire)
 
     expect(wire.receiveMaximum).toBe(65535)
-    expect(wire.maximumPacketSize).toBe(268435455)
+    expect(wire.maximumPacketSize).toBe(268435460)
     expect(await wire.publish("t", payload, { qos: 1 })).toBe(1)
     expect(await wire.publish("t", payload, { qos: 1 })).toBe(2)
     await expect(wire.publish("t", new Uint8Array(1000), { qos: 1 })).resolves.toBe(3)
@@ -4536,7 +4536,7 @@ describe("MqttWire client limits from CONNECT", () => {
     await connectClient(wire, { protocolVersion: "3.1.1" })
 
     expect(wire.receiveMaximum).toBe(65535)
-    expect(wire.maximumPacketSize).toBe(268435455)
+    expect(wire.maximumPacketSize).toBe(268435460)
     await expect(wire.publish("t", new Uint8Array(1000), { qos: 1 })).resolves.toBe(1)
   })
 })

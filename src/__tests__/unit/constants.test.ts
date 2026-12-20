@@ -82,7 +82,7 @@ describe("constants", () => {
     })
 
     it("defines packet size limits", () => {
-      expect(MAX_PACKET_SIZE).toBe(268_435_456) // MAX_VARIABLE_BYTE_INTEGER + 1
+      expect(MAX_PACKET_SIZE).toBe(268_435_460) // type byte + 4-byte length + MAX_VARIABLE_BYTE_INTEGER
       expect(DEFAULT_MAXIMUM_PACKET_SIZE).toBe(MAX_PACKET_SIZE)
     })
 
