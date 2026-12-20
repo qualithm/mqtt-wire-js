@@ -10,6 +10,7 @@ import {
   readPacketFrame,
   StreamFramer
 } from "../../../codec/framing.js"
+import { MAX_PACKET_SIZE } from "../../../constants.js"
 
 describe("readPacketFrame", () => {
   describe("complete packets", () => {
@@ -685,5 +686,32 @@ describe("StreamFramer oversize packets", () => {
       new Uint8Array([0x30, 0x03, 0x00, 0x01, 0x61]),
       new Uint8Array([0xc0, 0x00])
     ])
+  })
+})
+
+describe("packet size cap", () => {
+  it.each([Number.NaN, 0, 1, -1, 1.5, MAX_PACKET_SIZE + 1, Number.POSITIVE_INFINITY])(
+    "refuses a cap of %s",
+    (cap) => {
+      expect(() => new StreamFramer(cap)).toThrow(RangeError)
+      expect(() => readPacketFrame(new Uint8Array([0xc0, 0x00]), 0, cap)).toThrow(RangeError)
+    }
+  )
+
+  it("frames a header for the largest remaining length under the default cap", () => {
+    const framer = new StreamFramer()
+    framer.push(new Uint8Array([0x30, 0xff, 0xff, 0xff, 0x7f]))
+    expect(framer.read().status).toBe("incomplete")
+    expect(readPacketFrame(new Uint8Array([0x30, 0xff, 0xff, 0xff, 0x7f]), 0).status).toBe(
+      "incomplete"
+    )
+  })
+
+  it("cites the receiver's Maximum Packet Size for an oversize packet", () => {
+    const result = readPacketFrame(new Uint8Array([0x30, 0x05]), 0, 4)
+    expect(result.status).toBe("error")
+    if (result.status === "error") {
+      expect(result.error.specRef).toBe("§3.2.2.3.6, §4.13")
+    }
   })
 })

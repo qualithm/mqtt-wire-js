@@ -65,6 +65,25 @@ const INCOMPLETE: Extract<FrameResult, { status: "incomplete" }> = Object.freeze
 // -----------------------------------------------------------------------------
 
 /**
+ * Checks a packet size cap: a safe integer from 2, the smallest packet, to
+ * `MAX_PACKET_SIZE`.
+ *
+ * @param maxPacketSize - The cap, in bytes, header included
+ * @throws {RangeError} when the cap is outside that range or not an integer
+ */
+function checkMaxPacketSize(maxPacketSize: number): void {
+  if (
+    !Number.isSafeInteger(maxPacketSize) ||
+    maxPacketSize < 2 ||
+    maxPacketSize > MAX_PACKET_SIZE
+  ) {
+    throw new RangeError(
+      `maxPacketSize must be an integer from 2 to ${String(MAX_PACKET_SIZE)}, got ${String(maxPacketSize)}`
+    )
+  }
+}
+
+/**
  * Attempts to read a packet frame from a buffer.
  *
  * Returns frame information if a complete packet is available,
@@ -72,14 +91,16 @@ const INCOMPLETE: Extract<FrameResult, { status: "incomplete" }> = Object.freeze
  *
  * @param buffer - The buffer to read from
  * @param offset - Starting offset in the buffer
- * @param maxPacketSize - Maximum allowed packet size (default: spec max)
+ * @param maxPacketSize - Maximum allowed packet size, header included (default: spec max)
  * @returns Frame result indicating complete, incomplete, or error
+ * @throws {RangeError} when `maxPacketSize` isn't an integer from 2 to `MAX_PACKET_SIZE`
  */
 export function readPacketFrame(
   buffer: Uint8Array,
   offset: number,
   maxPacketSize = MAX_PACKET_SIZE
 ): FrameResult {
+  checkMaxPacketSize(maxPacketSize)
   const header = readFrameHeader(buffer, offset, maxPacketSize)
   if (header.status !== "header") {
     return header
@@ -138,7 +159,7 @@ function readFrameHeader(
       error: decodeError(
         "PACKET_TOO_LARGE",
         `packet size ${String(totalSize)} exceeds maximum ${String(maxPacketSize)}`,
-        "§3.1.2.11.4",
+        "§3.2.2.3.6, §4.13",
         offset
       )
     }
@@ -352,9 +373,11 @@ export class StreamFramer {
   /**
    * Creates a new stream framer.
    *
-   * @param maxPacketSize - Maximum allowed packet size
+   * @param maxPacketSize - Maximum allowed packet size, header included
+   * @throws {RangeError} when `maxPacketSize` isn't an integer from 2 to `MAX_PACKET_SIZE`
    */
   constructor(maxPacketSize = MAX_PACKET_SIZE) {
+    checkMaxPacketSize(maxPacketSize)
     this.maxPacketSize = maxPacketSize
   }
 
