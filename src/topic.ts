@@ -70,6 +70,10 @@ export function validateTopicName(topic: string): DecodeResult<string> {
     return err(decodeError("INVALID_TOPIC", "topic name exceeds maximum length", "§4.7.1"))
   }
 
+  if (topic.includes("\u0000")) {
+    return err(decodeError("INVALID_TOPIC", "topic name must not contain u+0000", "§4.7.3"))
+  }
+
   if (topic.includes(WILDCARD_SINGLE)) {
     return err(decodeError("INVALID_TOPIC", "topic name must not contain '+' wildcard", "§4.7.1"))
   }
