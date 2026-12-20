@@ -185,8 +185,8 @@ export type HookContext = {
  * wire can't see any connection but its own.
  * Throw an error to reject the connection. A CONNACK the specification forbids,
  * such as one with a reason code CONNACK doesn't define, rejects it the same way.
- * A thrown `ProtocolError` refuses with its reason code; any other throw refuses
- * with 0x80.
+ * A thrown `ProtocolError` refuses with its reason code when CONNACK can carry
+ * it; any other throw, or a code CONNACK can't carry, refuses with 0x80.
  *
  * On MQTT 3.1.1 a refusal's 5.0 reason code becomes a return code by
  * `defaultConnackReturnCode311`: 0x84 is 1, 0x85 is 2, 0x86 is 4, 0x87, 0x8A
@@ -376,10 +376,12 @@ export type MqttWireOptions = {
   /**
    * Choose the 3.1.1 return code, from 1 to 5, for a refusal: called with the
    * refusing CONNACK's 5.0 reason code, which is 0x80 when `onConnect` threw
-   * anything but a `ProtocolError`. Left unset, or for any other value, the
-   * wire uses `defaultConnackReturnCode311`, which sends 3 (server
-   * unavailable) for every code with no 3.1.1 equivalent. MQTT 5.0 sessions
-   * are unaffected.
+   * anything but a `ProtocolError`. It may be called more than once for one
+   * refusal, so keep it free of side effects. Left unset, or when it throws or
+   * gives any other value, the wire uses `defaultConnackReturnCode311`, which
+   * sends 3 (server unavailable) for every code with no 3.1.1 equivalent. The
+   * codes the specification fixes, 1 for 0x84 and 2 for 0x85, are never
+   * changed. MQTT 5.0 sessions are unaffected.
    */
   readonly connackReturnCode311?: (reasonCode: number) => number
   /**

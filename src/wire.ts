@@ -247,8 +247,6 @@ export class StateError extends MqttWireError {
  */
 const DELIVERED: HookContext = { signal: new AbortController().signal }
 
-/** The wire is always the server, so its packets keep the server's rules. */
-
 /** What the server accepts from the client, as its CONNACK says (§3.2.2.3). */
 type ServerCapabilities = {
   readonly receiveMaximum: number
@@ -286,8 +284,11 @@ function noSessionWhereNoneCanBe(connack: ConnackPacket, packet: ConnectPacket):
 }
 
 /**
- * The caller's 3.1.1 refusal codes, falling back to the default table for a
- * code outside 1 to 5, so a refusal always reaches the client.
+ * The caller's 3.1.1 refusal codes. The codes the specification fixes, 1 for
+ * an unsupported protocol level [MQTT-3.1.2-2] and 2 for a rejected client
+ * identifier [MQTT-3.1.3-9], stay as they are; for any other code the default
+ * table answers when the caller's function throws or gives a code outside 1 to
+ * 5, so a refusal always reaches the client.
  */
 function returnCode311(
   choose: ((reasonCode: number) => number) | undefined
@@ -296,10 +297,17 @@ function returnCode311(
     return defaultConnackReturnCode311
   }
   return (reasonCode) => {
-    const code = choose(reasonCode)
-    return Number.isInteger(code) && code >= 1 && code <= 5
-      ? code
-      : defaultConnackReturnCode311(reasonCode)
+    const fallback = defaultConnackReturnCode311(reasonCode)
+    if (reasonCode === 0x84 || reasonCode === 0x85) {
+      return fallback
+    }
+    let code: number
+    try {
+      code = choose(reasonCode)
+    } catch {
+      return fallback
+    }
+    return Number.isInteger(code) && code >= 1 && code <= 5 ? code : fallback
   }
 }
 

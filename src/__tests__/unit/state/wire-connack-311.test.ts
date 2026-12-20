@@ -129,6 +129,55 @@ describe("MqttWire connackReturnCode311", () => {
     expect(bytes).toEqual([0x20, 0x02, 0x00, 0x05])
   })
 
+  it("falls back to the default table when the chooser throws", async () => {
+    const throws = (): number => {
+      throw new Error("chooser fault")
+    }
+    const bytes = await connackBytes("3.1.1", refuse(0x87), { connackReturnCode311: throws })
+    expect(bytes).toEqual([0x20, 0x02, 0x00, 0x05])
+  })
+
+  it("falls back to the default table for a NaN", async () => {
+    const bytes = await connackBytes("3.1.1", fail, { connackReturnCode311: () => Number.NaN })
+    expect(bytes).toEqual([0x20, 0x02, 0x00, 0x03])
+  })
+
+  it.each([
+    [0x84, 1],
+    [0x85, 2]
+  ])(
+    "keeps the code the specification fixes for reason code %i",
+    async (reasonCode, returnCode) => {
+      const bytes = await connackBytes("3.1.1", refuse(reasonCode as ConnackPacket["reasonCode"]), {
+        connackReturnCode311: () => 5
+      })
+      expect(bytes).toEqual([0x20, 0x02, 0x00, returnCode])
+    }
+  )
+
+  it("keeps 2 for an empty client ID without clean session, refused before the hook", async () => {
+    const sent: Uint8Array[] = []
+    const wire = new MqttWire(
+      {
+        onSend: vi.fn(async (data: Uint8Array) => {
+          sent.push(data)
+          return Promise.resolve()
+        }),
+        onConnect: refuse(0x00)
+      },
+      { connackReturnCode311: () => 5 }
+    )
+    const connect: ConnectPacket = {
+      type: PacketType.CONNECT,
+      protocolVersion: "3.1.1",
+      clientId: "",
+      cleanStart: false,
+      keepAlive: 30
+    }
+    await wire.receive(encodePacket(connect, "3.1.1"))
+    expect([...sent[0]]).toEqual([0x20, 0x02, 0x00, 0x02])
+  })
+
   it("leaves a 5.0 refusal's reason code as it is", async () => {
     const bytes = await connackBytes("5.0", refuse(0x9f), { connackReturnCode311: () => 5 })
     expect(bytes.slice(0, 4)).toEqual([0x20, 0x03, 0x00, 0x9f])
