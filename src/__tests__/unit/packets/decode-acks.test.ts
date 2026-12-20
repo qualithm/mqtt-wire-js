@@ -51,10 +51,7 @@ describe.each(ACKS)("ack type $type", ({ type, firstByte, own, foreign, specRef 
   })
 
   it("decodes a reason string property", () => {
-    const result = decodePacket(
-      new Uint8Array([firstByte, 8, 0, 1, 0, 4, 0x1f, 0, 1, 0x78]),
-      "5.0"
-    )
+    const result = decodePacket(new Uint8Array([firstByte, 8, 0, 1, 0, 4, 0x1f, 0, 1, 0x78]), "5.0")
     expect(result.ok).toBe(true)
     if (result.ok) {
       expect(result.value.packet).toMatchObject({ properties: { reasonString: "x" } })

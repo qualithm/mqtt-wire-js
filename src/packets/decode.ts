@@ -178,10 +178,7 @@ function decodeWillMessage(
  *
  * @see MQTT 5.0 §3.1
  */
-function decodeConnect(
-  reader: BinaryReader,
-  options: DecodeOptions
-): DecodeResult<ConnectPacket> {
+function decodeConnect(reader: BinaryReader, options: DecodeOptions): DecodeResult<ConnectPacket> {
   // Protocol name
   const protocolName = reader.readMqttString()
   if (!protocolName.ok) {
@@ -1134,8 +1131,7 @@ type PacketDecoder = (ctx: DecoderContext) => DecodeResult<MqttPacket>
 /** Decoder lookup table. */
 const PACKET_DECODERS: Readonly<Partial<Record<number, PacketDecoder>>> = {
   [PacketType.CONNECT]: (ctx) => decodeConnect(ctx.reader, ctx.options),
-  [PacketType.CONNACK]: (ctx) =>
-    decodeConnack(ctx.reader, ctx.version, ctx.options),
+  [PacketType.CONNACK]: (ctx) => decodeConnack(ctx.reader, ctx.version, ctx.options),
   [PacketType.PUBLISH]: (ctx) =>
     decodePublish(ctx.reader, ctx.flags, ctx.remainingLength, ctx.version, ctx.options),
   [PacketType.PUBACK]: (ctx) => decodeAck<PubackPacket>(PacketType.PUBACK, ctx),
