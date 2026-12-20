@@ -4174,6 +4174,34 @@ describe("batchReplies", () => {
     ])
   })
 
+  it("settles a publish made while a hook is pending with its own onSend call", async () => {
+    let release: () => void = () => undefined
+    const hookDone = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const { wire, onSend, sentPackets } = createWire(
+      { onPublish: async () => hookDone },
+      { ...unlimited, batchReplies: true, pubackAfterDelivery: true }
+    )
+    await connectClient(wire)
+    onSend.mockClear()
+    sentPackets.length = 0
+
+    const receiving = wire.receive(chunk([{ type: PacketType.PINGREQ }, publish(1)]))
+    await Promise.resolve()
+    const sent = wire.publish("cmd", new Uint8Array([7]), { qos: 1 })
+    await sent
+    // The publish went out on its own, before the chunk's replies.
+    expect(onSend).toHaveBeenCalledTimes(1)
+    expect(decodeAll(sentPackets[0]).map((packet) => packet.type)).toEqual([PacketType.PUBLISH])
+
+    onSend.mockRejectedValueOnce(new Error("socket closed"))
+    await expect(wire.publish("cmd", new Uint8Array([8]))).rejects.toThrow("socket closed")
+
+    release()
+    await receiving
+  })
+
   it("sends one onSend call per reply when off", async () => {
     const { wire, onSend } = createWire({}, unlimited)
     await connectClient(wire)

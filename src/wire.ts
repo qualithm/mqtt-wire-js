@@ -876,7 +876,7 @@ export class MqttWire {
     }
 
     try {
-      await this.sendPacket(outbound)
+      await this.sendPacket(outbound, true)
     } catch (error) {
       // Nothing reached the client, so nothing it could acknowledge or refer to stays held.
       if (outbound.packetId !== undefined) {
@@ -2117,7 +2117,14 @@ export class MqttWire {
    *
    * @throws {StateError} when the state allows no such packet
    */
-  private async sendPacket(packet: MqttPacket): Promise<void> {
+  /**
+   * Send `packet`, or add it to the reply batch while one is collecting.
+   *
+   * @param ownSend - Send it on its own even while a batch collects, so the
+   *   promise settles with its own `onSend`, as a publish needs. Waiting on the
+   *   batch instead would never settle for a hook that awaits its own publish.
+   */
+  private async sendPacket(packet: MqttPacket, ownSend = false): Promise<void> {
     if (!this.maySend(packet)) {
       throw new StateError(
         `cannot send packet type ${String(packet.type)} in state ${this.state}`,
@@ -2126,7 +2133,7 @@ export class MqttWire {
     }
     const data = this.encodeWithinClientLimit(packet)
     const batch = this.replyBatch
-    if (batch === null) {
+    if (batch === null || ownSend) {
       await this.transmit([data])
       return
     }
