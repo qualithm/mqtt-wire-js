@@ -42,7 +42,21 @@ function fields(wire: MqttWire): Record<string, unknown> {
     connectTimer: _connectTimer,
     ...rest
   } = wire as unknown as Record<string, unknown>
-  return rest
+  return Object.fromEntries(Object.entries(rest).map(([key, value]) => [key, comparable(value)]))
+}
+
+/**
+ * Runtime objects whose internals differ between two equal instances on some
+ * engines (Deno's promises and abort controllers) compare by kind and state.
+ */
+function comparable(value: unknown): unknown {
+  if (value instanceof Promise) {
+    return "Promise"
+  }
+  if (value instanceof AbortController) {
+    return { aborted: value.signal.aborted }
+  }
+  return value
 }
 
 describe("MqttWire reset()", () => {
@@ -67,9 +81,6 @@ describe("MqttWire reset()", () => {
       await Promise.resolve()
 
       expect(fields(used)).toEqual(fields(new MqttWire(hooks, options)))
-      // toEqual can't see an AbortController's state.
-      const { hookAbort } = used as unknown as { hookAbort: AbortController }
-      expect(hookAbort.signal.aborted).toBe(false)
     }
   )
 
