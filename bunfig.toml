@@ -2,8 +2,3 @@
 # up to the first blank line. Repo-only [install] keys go after that line, before any other table.
 [install]
 minimumReleaseAge = 259200
-
-[test]
-preload = ["./src/__tests__/setup.ts"]
-coverage = false
-coverageSkipTestFiles = true
