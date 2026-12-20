@@ -88,6 +88,11 @@ describe("Session Expiry Interval", () => {
     expect(connack.properties?.sessionExpiryInterval).toBeUndefined()
   })
 
+  it("drops an interval the hook set when the client asked for none, under none", async () => {
+    const connack = await connackFor("5.0", {}, { properties: { sessionExpiryInterval: 60 } })
+    expect(connack.properties?.sessionExpiryInterval ?? 0).toBe(0)
+  })
+
   it("adds nothing to a refusal", async () => {
     const connack = await connackFor("5.0", asked, { reasonCode: 0x87 })
     expect(connack.properties?.sessionExpiryInterval).toBeUndefined()

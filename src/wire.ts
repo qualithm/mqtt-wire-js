@@ -1351,20 +1351,27 @@ export class MqttWire {
   }
 
   /**
-   * Under `sessionExpiry: "none"`, an accepting 5.0 CONNACK tells a client that
-   * asked for a session that none is kept.
+   * Under `sessionExpiry: "none"`, an accepting 5.0 CONNACK never promises a
+   * session: it answers a non-zero request with 0, and drops an interval the
+   * hook set when the client asked for none.
    */
   private applySessionExpiry(connack: ConnackPacket, packet: ConnectPacket): ConnackPacket {
-    const requested = packet.properties?.sessionExpiryInterval ?? 0
     if (
       this.options.sessionExpiry !== "none" ||
       this.protocolVersion !== "5.0" ||
-      connack.reasonCode !== 0x00 ||
-      requested === 0
+      connack.reasonCode !== 0x00
     ) {
       return connack
     }
-    return { ...connack, properties: { ...connack.properties, sessionExpiryInterval: 0 } }
+    const requested = packet.properties?.sessionExpiryInterval ?? 0
+    if (requested !== 0) {
+      return { ...connack, properties: { ...connack.properties, sessionExpiryInterval: 0 } }
+    }
+    if ((connack.properties?.sessionExpiryInterval ?? 0) === 0) {
+      return connack
+    }
+    const { sessionExpiryInterval: _promised, ...properties } = connack.properties ?? {}
+    return { ...connack, properties }
   }
 
   /** The capabilities the options alone give. */
