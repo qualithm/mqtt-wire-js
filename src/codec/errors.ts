@@ -10,12 +10,15 @@
  * - `INVALID_PACKET`: the packet breaks a rule the MQTT specification sets for its sender.
  * - `VALUE_OUT_OF_RANGE`: a number isn't an integer its field can carry.
  * - `STRING_TOO_LONG`: a string is over 65,535 bytes of UTF-8.
+ * - `INVALID_STRING`: a string holds U+0000, a control character MQTT
+ *   refuses, or a lone surrogate, which the decoder would refuse.
  * - `BINARY_TOO_LONG`: binary data is over 65,535 bytes.
  */
 export type EncodeErrorCode =
   | "INVALID_PACKET"
   | "VALUE_OUT_OF_RANGE"
   | "STRING_TOO_LONG"
+  | "INVALID_STRING"
   | "BINARY_TOO_LONG"
 
 /**

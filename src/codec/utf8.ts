@@ -89,6 +89,29 @@ export function isValidMqttString(str: string): boolean {
 }
 
 /**
+ * Whether a string holds a UTF-16 surrogate that isn't half of a pair, which
+ * UTF-8 can't carry.
+ *
+ * @param str - The string to check
+ * @returns true if any surrogate is unpaired
+ */
+function hasLoneSurrogate(str: string): boolean {
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = str.charCodeAt(i + 1)
+      if (!(next >= 0xdc00 && next <= 0xdfff)) {
+        return true
+      }
+      i++
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
  * Validates UTF-8 bytes for MQTT compliance.
  *
  * Checks that the bytes:
@@ -248,10 +271,20 @@ export function decodeMqttString(
  * @param str - The string to encode
  * @returns The length-prefixed UTF-8 bytes
  * @throws {EncodeError} `STRING_TOO_LONG` if the encoded string exceeds 65,535 bytes
+ * @throws {EncodeError} `INVALID_STRING` if the string holds U+0000, a control
+ *   character in U+0001 to U+001F or U+007F to U+009F, or a lone surrogate,
+ *   which `decodeMqttString` refuses
  *
  * @see MQTT 5.0 §1.5.4
  */
 export function encodeMqttString(str: string): Uint8Array {
+  if (!isValidMqttString(str) || hasLoneSurrogate(str)) {
+    throw new EncodeError(
+      "INVALID_STRING",
+      "mqtt string contains u+0000, a control character or a lone surrogate",
+      "§1.5.4"
+    )
+  }
   const encoded = encodeUtf8(str)
 
   if (encoded.length > 65_535) {

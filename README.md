@@ -136,11 +136,12 @@ Subscription Identifier in PUBLISH. `encodePacket` throws an `EncodeError` (a `R
 stable `code`) for a packet the MQTT specification forbids sending, and writes nothing: a QoS 1 or 2
 PUBLISH with no packet identifier, an empty SUBSCRIBE or UNSUBSCRIBE, a 3.1.1 password with no
 username, a refusing CONNACK that reports a session, Maximum QoS 2 in a CONNACK, an AUTH on 3.1.1,
-or a 5.0 UNSUBACK with no reason codes. A number its field can't carry (too large, negative,
-fractional, or 0 where the specification forbids it) throws one too, with code `VALUE_OUT_OF_RANGE`
-and the field's name, instead of wrapping to another value. Pass `{ sender: "server" }` as its third
-argument to check the rules that bind only a server too: no Session Expiry Interval in DISCONNECT.
-`MqttWire` always does.
+or a 5.0 UNSUBACK with no reason codes. A string holding U+0000, a control character MQTT refuses or
+a lone surrogate throws one with code `INVALID_STRING`, so the encoder never writes what the decoder
+refuses. A number its field can't carry (too large, negative, fractional, or 0 where the
+specification forbids it) throws one too, with code `VALUE_OUT_OF_RANGE` and the field's name,
+instead of wrapping to another value. Pass `{ sender: "server" }` as its third argument to check the
+rules that bind only a server too: no Session Expiry Interval in DISCONNECT. `MqttWire` always does.
 
 Each packet type carries only the reason codes its table in the specification lists. The packet
 types name them (`PubackReasonCode`, `DisconnectReasonCode` and so on), and both `encodePacket` and
