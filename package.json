@@ -1,6 +1,6 @@
 {
   "name": "@qualithm/mqtt-wire",
-  "version": "0.20.0",
+  "version": "0.21.0",
   "description": "Server-side MQTT protocol codec and connection state machine for JavaScript and TypeScript runtimes.",
   "private": false,
   "type": "module",
@@ -59,7 +59,7 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.0.0"
   },
   "scripts": {
     "analyze:bundle": "bun run scripts/analyze-bundle.ts",

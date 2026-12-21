@@ -18,7 +18,7 @@ and manages per-connection protocol state.
   ID
 - **Topic Aliases** — MQTT 5.0 topic aliases in both directions, within the limits each side
   advertises
-- **Multi-runtime** — Works with Bun, Node.js 20+, and Deno
+- **Multi-runtime** — Works with Bun, Node.js 22+, and Deno
 
 Your code owns what the wire leaves to the server around it:
 
@@ -35,6 +35,9 @@ bun add @qualithm/mqtt-wire
 # or
 npm install @qualithm/mqtt-wire
 ```
+
+It supports Node.js 22 and later, the versions that still get security fixes. CI tests Node.js 22,
+the lowest, and Node.js 24, the newest long-term support release.
 
 ## Quick Start
 
@@ -653,7 +656,7 @@ command.
 
 ### Prerequisites
 
-- [Bun](https://bun.sh/) (recommended), Node.js 20+, or [Deno](https://deno.land/)
+- [Bun](https://bun.sh/) (recommended), Node.js 22+, or [Deno](https://deno.land/)
 - [mosquitto](https://mosquitto.org/) — provides `mosquitto_pub` / `mosquitto_sub` for conformance
   tests (`brew install mosquitto`)
 
