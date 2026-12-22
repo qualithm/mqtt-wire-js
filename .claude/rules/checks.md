@@ -42,5 +42,5 @@ bun --bun run test:unit                        # Bun; without --bun, vitest runs
 deno run -A npm:vitest run src/__tests__/unit  # Deno
 ```
 
-and repeats the unit tests on the oldest supported Bun (1.3.14) and, while `engines.node` admits it,
-on Node.js 20. Every PR runs them on the current Bun and Node.js 22.
+and repeats the unit tests on the oldest supported Bun (1.3.14), on Node.js 24 and, while
+`engines.node` admits it, on Node.js 20. Every PR runs them on the current Bun and Node.js 22.
