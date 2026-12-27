@@ -9,7 +9,10 @@ import type {
   ConnackPacket,
   ConnectPacket,
   DisconnectPacket,
+  PubackPacket,
+  PubcompPacket,
   PublishPacket,
+  PubrecPacket,
   SubackPacket,
   SubscribePacket,
   UnsubackPacket,
@@ -155,6 +158,14 @@ export type OutboundFlow = QoS1OutboundFlow | QoS2OutboundFlow
  * Inbound flows (client → server).
  */
 export type InboundFlow = QoS1InboundFlow | QoS2InboundFlow
+
+/**
+ * The client's packet that ends the flow of a message `publish()` sent: PUBACK
+ * at QoS 1, PUBCOMP at QoS 2, or a PUBREC that refuses a QoS 2 message. A
+ * `reasonCode` of 0x80 or above means the client refused the message; none
+ * means success.
+ */
+export type PublishAcknowledgement = PubackPacket | PubrecPacket | PubcompPacket
 
 // -----------------------------------------------------------------------------
 // Lifecycle Hooks (Server-Side)

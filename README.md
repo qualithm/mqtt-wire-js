@@ -491,6 +491,24 @@ unacknowledged messages, or `PacketTooLargeError` when the PUBLISH is over its M
 Any other packet over that size drops its Reason String and User Properties; one that still doesn't
 fit ends the session like a hook error, with `PacketTooLargeError`.
 
+### Know when the client has a message
+
+`publish()` resolves once the message is sent. At QoS 1 or 2, pass `onAcknowledged` to learn that
+the client has it:
+
+```ts
+await wire.publish("topic", payload, {
+  qos: 1,
+  onAcknowledged: (ack) => {
+    const refused = (ack.reasonCode ?? 0) >= 0x80
+    console.log(refused ? "the client refused it" : "the client has it")
+  }
+})
+```
+
+It runs once, and may run before `publish()` resolves. It never runs if the session ends first, so
+set a time limit on any wait for it.
+
 Every error the wire throws or reports is an `MqttWireError`, unless your own hook threw it. Branch
 on its `code`: the codes are stable, and messages may change in any release.
 
