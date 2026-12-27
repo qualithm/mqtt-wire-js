@@ -994,6 +994,134 @@ describe("MqttWire (Server-Side)", () => {
     })
   })
 
+  describe("onAcknowledged", () => {
+    const payload = new Uint8Array([1])
+
+    it("runs once on a QoS 1 message's PUBACK, with its reason code", async () => {
+      const { wire } = createWire()
+      await connectClient(wire)
+      const first = vi.fn()
+      const second = vi.fn()
+      await wire.publish("a", payload, { qos: 1, onAcknowledged: first })
+      await wire.publish("b", payload, { qos: 1, onAcknowledged: second })
+
+      await receivePacket(wire, { type: PacketType.PUBACK, packetId: 2, reasonCode: 0x80 })
+      expect(first).not.toHaveBeenCalled()
+      expect(second).toHaveBeenCalledTimes(1)
+      expect(second.mock.calls[0]?.[0]).toMatchObject({ packetId: 2, reasonCode: 0x80 })
+
+      await receivePacket(wire, { type: PacketType.PUBACK, packetId: 1 })
+      await receivePacket(wire, { type: PacketType.PUBACK, packetId: 1 })
+      expect(first).toHaveBeenCalledTimes(1)
+      expect(second).toHaveBeenCalledTimes(1)
+    })
+
+    it("runs on a QoS 2 message's PUBCOMP, not on the PUBREC that accepts it", async () => {
+      const { wire } = createWire()
+      await connectClient(wire)
+      const onAcknowledged = vi.fn()
+      await wire.publish("a", payload, { qos: 2, onAcknowledged })
+
+      await receivePacket(wire, { type: PacketType.PUBREC, packetId: 1 })
+      expect(onAcknowledged).not.toHaveBeenCalled()
+      await receivePacket(wire, { type: PacketType.PUBCOMP, packetId: 1 })
+      expect(onAcknowledged).toHaveBeenCalledTimes(1)
+      expect(onAcknowledged.mock.calls[0]?.[0]).toMatchObject({ type: PacketType.PUBCOMP })
+    })
+
+    it("runs on the PUBREC that refuses a QoS 2 message", async () => {
+      const { wire } = createWire()
+      await connectClient(wire)
+      const onAcknowledged = vi.fn()
+      await wire.publish("a", payload, { qos: 2, onAcknowledged })
+
+      await receivePacket(wire, { type: PacketType.PUBREC, packetId: 1, reasonCode: 0x97 })
+      expect(onAcknowledged).toHaveBeenCalledTimes(1)
+      expect(onAcknowledged.mock.calls[0]?.[0]).toMatchObject({
+        type: PacketType.PUBREC,
+        reasonCode: 0x97
+      })
+    })
+
+    it("runs on MQTT 3.1.1, whose PUBACK has no reason code", async () => {
+      const { wire } = createWire()
+      await connectClient(wire, { protocolVersion: "3.1.1" })
+      const onAcknowledged = vi.fn()
+      await wire.publish("a", payload, { qos: 1, onAcknowledged })
+      await receivePacket(wire, { type: PacketType.PUBACK, packetId: 1 }, "3.1.1")
+      expect(onAcknowledged).toHaveBeenCalledTimes(1)
+    })
+
+    it("runs for an acknowledgement that arrives before publish() resolves", async () => {
+      let sent: () => void = () => undefined
+      let held = false
+      const { wire } = createWire({
+        onSend: async () =>
+          held
+            ? new Promise<void>((resolve) => {
+                sent = resolve
+              })
+            : Promise.resolve()
+      })
+      await connectClient(wire)
+      held = true
+      const onAcknowledged = vi.fn()
+      const publishing = wire.publish("a", payload, { qos: 1, onAcknowledged })
+      await receivePacket(wire, { type: PacketType.PUBACK, packetId: 1 })
+      expect(onAcknowledged).toHaveBeenCalledTimes(1)
+      sent()
+      await publishing
+    })
+
+    it("never runs for a message that failed to send, though its packet ID is used again", async () => {
+      let failing = false
+      const { wire } = createWire({
+        onSend: async () =>
+          failing ? Promise.reject(new Error("socket closed")) : Promise.resolve()
+      })
+      await connectClient(wire)
+      const lost = vi.fn()
+      failing = true
+      await expect(wire.publish("a", payload, { qos: 1, onAcknowledged: lost })).rejects.toThrow(
+        "socket closed"
+      )
+      failing = false
+      // Whichever id the wire picks next, acknowledging it is not the lost message's.
+      const packetId = await wire.publish("a", payload, { qos: 1 })
+      await receivePacket(wire, { type: PacketType.PUBACK, packetId: packetId ?? 0 })
+      await receivePacket(wire, { type: PacketType.PUBACK, packetId: 1 })
+      expect(lost).not.toHaveBeenCalled()
+    })
+
+    it("never runs at QoS 0, or for the session before a reset()", async () => {
+      const { wire } = createWire()
+      await connectClient(wire)
+      const onAcknowledged = vi.fn()
+      await wire.publish("a", payload, { onAcknowledged })
+      await wire.publish("a", payload, { qos: 1, onAcknowledged })
+      wire.reset()
+      await connectClient(wire)
+      await wire.publish("a", payload, { qos: 1 })
+      await receivePacket(wire, { type: PacketType.PUBACK, packetId: 1 })
+      expect(onAcknowledged).not.toHaveBeenCalled()
+    })
+
+    it("ends the session when it throws, as a hook does", async () => {
+      const onError = vi.fn()
+      const { wire } = createWire({ onError })
+      await connectClient(wire)
+      await wire.publish("a", payload, {
+        qos: 1,
+        onAcknowledged: () => {
+          throw new Error("boom")
+        }
+      })
+      await receivePacket(wire, { type: PacketType.PUBACK, packetId: 1 })
+      expect(onError).toHaveBeenCalledTimes(1)
+      expect(wire.isConnected).toBe(false)
+    })
+  })
+
   describe("PUBREL handling", () => {
     it("sends PUBCOMP 0x92 for an unknown packet id on MQTT 5.0", async () => {
       const { wire, sentPackets } = createWire()

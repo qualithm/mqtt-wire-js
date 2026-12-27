@@ -58,6 +58,7 @@ import {
   type HookContext,
   type LifecycleHooks,
   type MqttWireOptions,
+  type PublishAcknowledgement,
   type PublishOutcome
 } from "./state/types.js"
 import {
@@ -523,6 +524,8 @@ export class MqttWire {
 
   // QoS flow tracking
   private readonly qosFlows: QoSFlowTracker
+  /** What `publish()` calls once the client acknowledges a message, by packet ID. */
+  private readonly acknowledging = new Map<number, (packet: PublishAcknowledgement) => void>()
 
   // Topic alias management
   private topicAliases: TopicAliasManager | null = null
@@ -873,6 +876,15 @@ export class MqttWire {
    * [MQTT-3.3.4-3], unless `options.properties.subscriptionIdentifiers` gives
    * them.
    *
+   * It resolves once the packet is sent, before the client acknowledges it. To
+   * learn that the client has a QoS 1 or 2 message, give `onAcknowledged`: it
+   * runs once, with the packet that ends the message's flow (a PUBACK, a
+   * PUBCOMP, or a PUBREC that refuses it). A Reason Code of 0x80 or above
+   * means the client refused the message. It may run before `publish()`
+   * resolves. It never runs at QoS 0, after `publish()` rejects, or once the
+   * session ends, so bound any wait on it. One that throws ends the session, as
+   * a hook that throws does.
+   *
    * @param topic - Topic name
    * @param payload - Message payload
    * @param options - Publish options
@@ -892,6 +904,7 @@ export class MqttWire {
       qos?: QoS
       retain?: boolean
       properties?: PublishPacket["properties"]
+      onAcknowledged?: (packet: PublishAcknowledgement) => void
     } = {}
   ): Promise<number | undefined> {
     if (this.state !== "connected") {
@@ -943,21 +956,13 @@ export class MqttWire {
     const assigned = aliases?.getOrAssignOutbound(topic)
 
     // Track QoS flow before sending
-    const now = Date.now()
-    if (qos === 1) {
-      this.qosFlows.startQoS1Outbound(outbound, now)
-    } else if (qos === 2) {
-      this.qosFlows.startQoS2Outbound(outbound, now)
-    }
+    this.startOutbound(outbound, options.onAcknowledged)
 
     try {
       await this.sendPacket(outbound, true)
     } catch (error) {
       // Nothing reached the client, so nothing it could acknowledge or refer to stays held.
-      if (outbound.packetId !== undefined) {
-        this.qosFlows.cancelOutbound(outbound.packetId)
-        this.packetIds.release(outbound.packetId)
-      }
+      this.cancelOutbound(outbound)
       if (assigned?.sendTopic === true) {
         aliases?.releaseOutbound(topic, assigned.alias)
       }
@@ -1792,10 +1797,45 @@ export class MqttWire {
     )
   }
 
+  /** Track a QoS 1 or 2 message about to be sent, until its flow ends. */
+  private startOutbound(
+    packet: PublishPacket,
+    onAcknowledged?: (packet: PublishAcknowledgement) => void
+  ): void {
+    if (packet.packetId === undefined) {
+      return
+    }
+    if (packet.qos === 1) {
+      this.qosFlows.startQoS1Outbound(packet, Date.now())
+    } else {
+      this.qosFlows.startQoS2Outbound(packet, Date.now())
+    }
+    if (onAcknowledged !== undefined) {
+      this.acknowledging.set(packet.packetId, onAcknowledged)
+    }
+  }
+
+  /** Forget a QoS 1 or 2 message that was never sent. */
+  private cancelOutbound({ packetId }: PublishPacket): void {
+    if (packetId !== undefined) {
+      this.qosFlows.cancelOutbound(packetId)
+      this.acknowledging.delete(packetId)
+      this.packetIds.release(packetId)
+    }
+  }
+
+  /** Free the packet ID of a message whose flow has ended, and tell its publisher. */
+  private finishOutbound(packet: PublishAcknowledgement): void {
+    const onAcknowledged = this.acknowledging.get(packet.packetId)
+    this.acknowledging.delete(packet.packetId)
+    this.packetIds.release(packet.packetId)
+    onAcknowledged?.(packet)
+  }
+
   private handlePuback(packet: PubackPacket): void {
     const result = this.qosFlows.handlePuback(packet)
     if (result.success && result.flow) {
-      this.packetIds.release(packet.packetId)
+      this.finishOutbound(packet)
     }
   }
 
@@ -1813,7 +1853,7 @@ export class MqttWire {
       await this.sendPacket(pubrel)
     } else if (result.flow) {
       // A failure reason code ends the flow, so its packet ID is free again.
-      this.packetIds.release(packet.packetId)
+      this.finishOutbound(packet)
     }
   }
 
@@ -1842,7 +1882,7 @@ export class MqttWire {
   private handlePubcomp(packet: PubcompPacket): void {
     const result = this.qosFlows.handlePubcomp(packet)
     if (result.success && result.flow) {
-      this.packetIds.release(packet.packetId)
+      this.finishOutbound(packet)
     }
   }
 
@@ -2357,6 +2397,7 @@ export class MqttWire {
     this.inboundUnacknowledged = 0
     this.qos2Deliveries.clear()
     this.qosFlows.clear()
+    this.acknowledging.clear()
     this.packetIds.reset()
     this.clientReceiveMaximum = DEFAULT_CLIENT_RECEIVE_MAXIMUM
     this.clientMaximumPacketSize = DEFAULT_CLIENT_MAXIMUM_PACKET_SIZE
